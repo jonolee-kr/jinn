@@ -201,6 +201,7 @@ export function buildSessionTools(): JinnMcpTool[] {
       properties: {
         sessionId: { type: "string" },
         message: { type: "string" },
+        asOperator: { type: "boolean", description: "Request gateway-verified operator provenance for this relay when eligible." },
       },
       required: ["sessionId", "message"],
     },
@@ -208,11 +209,15 @@ export function buildSessionTools(): JinnMcpTool[] {
       const callerId = requireCallerIdentity(ctx);
       const sessionId = requireString(args, "sessionId");
       const message = requireString(args, "message");
+      const asOperator = args.asOperator === true;
       if (callerId === sessionId) {
         // Same refusal the gateway gives; checked here to save the round trip.
         throw new JinnMcpToolError("cannot message your own session — write your conclusion in your reply instead.");
       }
-      const { status, body } = await gatewayRequest(ctx, "POST", `${sessionPath(sessionId)}/message`, { message });
+      const { status, body } = await gatewayRequest(ctx, "POST", `${sessionPath(sessionId)}/message`, {
+        message,
+        ...(asOperator ? { asOperator: true } : {}),
+      });
       if (status >= 400) throw gatewayFailure(`messaging session "${sessionId}"`, status, body);
       return {
         status: "queued",

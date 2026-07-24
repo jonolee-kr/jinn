@@ -189,6 +189,8 @@ export class SlackConnector implements Connector {
         text: parentContext + ((event as any).text || ""),
         attachments,
         raw: event,
+        allowlistEnforced: this.allowedUsers !== null,
+        rawOperatorText: (event as any).text || "",
         transportMeta: {
           channelType: ((event as any).channel_type as string) || "channel",
           team: ((event as any).team as string) || null,
@@ -267,6 +269,8 @@ export class SlackConnector implements Connector {
         text: mentionText,
         attachments,
         raw: event,
+        allowlistEnforced: this.allowedUsers !== null,
+        rawOperatorText: event.text || "",
         transportMeta: {
           channelType: (event as any).channel_type || "channel",
           team: (event as any).team || null,

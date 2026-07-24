@@ -277,6 +277,10 @@ export interface IncomingMessage {
   attachments: Attachment[];
   raw: unknown;
   transportMeta?: JsonObject;
+  /** Slack connector stamped this after enforcing a non-empty allowlist. */
+  allowlistEnforced?: boolean;
+  /** Exact connector-origin text, before thread-context prompt decoration. */
+  rawOperatorText?: string;
 }
 
 export interface Attachment {
