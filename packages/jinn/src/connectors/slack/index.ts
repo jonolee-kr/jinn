@@ -391,6 +391,7 @@ export class SlackConnector implements Connector {
         text: prompt,
         attachments: [],
         raw: event,
+        // Reactions have no raw operator utterance, so they never mint operator ingress.
         transportMeta: {
           channelType: "channel",
           team: null,

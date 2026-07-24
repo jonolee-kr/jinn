@@ -195,13 +195,13 @@ export function buildSessionTools(): JinnMcpTool[] {
 
   const sendToSession: JinnMcpTool = {
     name: "send_to_session",
-    description: "Send a follow-up message to another session; gateway guards apply.",
+    description: "Send to another session.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: { type: "string" },
         message: { type: "string" },
-        asOperator: { type: "boolean", description: "Request gateway-verified operator provenance for this relay when eligible." },
+        asOperator: { type: "boolean" },
       },
       required: ["sessionId", "message"],
     },

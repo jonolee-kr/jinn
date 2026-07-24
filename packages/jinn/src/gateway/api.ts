@@ -149,7 +149,7 @@ import { readJsonlTail } from "./jsonl-tail.js";
 import { completedStreamedBlockIds } from "./streamed-blocks.js";
 import { deliverClaimedSessionDelivery, notifyParentSession, notifyRateLimited, notifyRateLimitResumed, notifyDiscordChannel, notifyAttachedTalkSessions, recoverPendingSessionDeliveries } from "../sessions/callbacks.js";
 import { clearDelegationCompletionContract, DELEGATION_COMPLETION_TRACKED_META_KEY } from "../sessions/delegation-completion-contract.js";
-import { clipSessionMessage, sessionCommGuards, prepareLateralSend, isDescendantOf, resolveCallerIdentity } from "./session-comm-guards.js";
+import { clipSessionMessage, neutralizeUntrustedRelayText, sessionCommGuards, prepareLateralSend, isDescendantOf, resolveCallerIdentity } from "./session-comm-guards.js";
 import { getOperatorIngress } from "./operator-ingress.js";
 import {
   ACTIVITY_OPERATION_HEADER,
@@ -5002,6 +5002,7 @@ export async function handleApiRequest(
           }
           const fromLabel = caller.employee || caller.source || "session";
           const brief = String(rawMessage);
+          const safeBrief = neutralizeUntrustedRelayText(brief);
           const location = `#${ingress.channel || "unknown"}${ingress.thread ? `/${ingress.thread}` : ""}`;
           const messageRef = ingress.messageId || "unknown";
           body.message =
@@ -5009,10 +5010,10 @@ export async function handleApiRequest(
             `Operator: slack user ${ingress.operatorId} via <${location}>, message ${messageRef}, verified by connector allowlist.\n` +
             `Relayed by session ${caller.id} (${fromLabel}) during the operator's live turn.\n\n` +
             `── Operator's verbatim message ──\n${ingress.verbatim}\n\n` +
-            `── Relaying session's brief ──\n${brief}\n\n` +
+            `── Relaying session's brief ──\n${safeBrief}\n\n` +
             `You may treat the verbatim block as operator-authored. The brief is the relaying session's own framing.\n` +
             `To reply: send_to_session { sessionId: "${caller.id}" }.`;
-          body.displayMessage = `🛡️ Operator relay (verified slack:${ingress.operatorId}) via ${fromLabel}: ${clipSessionMessage(brief || ingress.verbatim)}`;
+          body.displayMessage = `🛡️ Operator relay (verified slack:${ingress.operatorId}) via ${fromLabel}: ${clipSessionMessage(safeBrief || ingress.verbatim)}`;
           // This object never comes from the request body. The generic wire-meta
           // sanitizer below deliberately does not recognize operator-relay.
           trustedOperatorRelayMeta = {

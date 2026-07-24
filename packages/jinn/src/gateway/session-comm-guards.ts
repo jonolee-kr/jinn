@@ -218,6 +218,11 @@ export function clipSessionMessage(text: string, max = 220): string {
   return (lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd() + "…";
 }
 
+/** Prefix relay-body lines that could counterfeit a trusted relay envelope. */
+export function neutralizeUntrustedRelayText(text: string): string {
+  return text.replace(/(^|\n|\r)([ \t\r]*)(?=(?:🛡(?:\uFE0F)?|──))/g, "$1$2[unverified] ");
+}
+
 /**
  * Apply the lateral-send guards and build the injected message for an
  * agent-initiated send: the ENGINE prompt carries full sender identity, the hop
@@ -234,7 +239,7 @@ export function prepareLateralSend(opts: {
   guards: SessionCommGuards;
 }): LateralSendPlan {
   const { caller, targetSessionId, guards } = opts;
-  const message = opts.message.replace(/^🛡️/gm, "[unverified] 🛡️");
+  const message = neutralizeUntrustedRelayText(opts.message);
   if (caller.id === targetSessionId) {
     return {
       ok: false,
