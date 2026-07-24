@@ -18,6 +18,12 @@ This is deliberately a local SQLite fact rather than an in-memory set or Slack h
 
 Existing, pre-policy sessions already have matching keys, so enabling `mention` preserves continuity for their old threads by treating them as claimed.
 
+## Scoped session lookup semantics
+
+`getSessionBySessionKey()` remains archived-inclusive because it is also the durable identity lookup for delegation idempotency receipts, cron bridge repair, and workflow probes or stops. Those paths need historical rows even when a session is no longer routable. Routing and Slack claim checks instead use `getRoutableSessionBySessionKey()`, which excludes archived rows so archiving a session un-claims its thread without breaking durable replay or audit behavior.
+
+For channel roots, `thread_ts === ts` is treated as a root just like an absent `thread_ts`. Ordinary `thread_broadcast` replies retain a distinct root timestamp and are unaffected.
+
 ## Dispatch and failure behavior
 
 Channel message events first reject roots, duplicate deliveries, and messages that contain the bot mention (the `app_mention` event owns those). The short-lived, bounded delivery map has a ten-minute TTL and a maximum of 500 entries; it prevents only near-simultaneous duplicate event deliveries. It is not claim storage.
