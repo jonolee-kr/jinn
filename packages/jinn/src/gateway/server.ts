@@ -18,7 +18,7 @@ import {
   refreshPiModels,
 } from "../shared/models.js";
 import { configureLogger, logger } from "../shared/logger.js";
-import { initDb, scheduleFtsBackfill, recoverStaleSessions, recoverStaleQueueItems, clearAllPartialMessages, consumeRestartAcknowledgements, getInterruptedSessions, isLegacyWorkflowRunSession, listSessions, updateSession, getSession, RESTART_ACK_META_KEY } from "../sessions/registry.js";
+import { initDb, scheduleFtsBackfill, recoverStaleSessions, recoverStaleQueueItems, clearAllPartialMessages, consumeRestartAcknowledgements, getInterruptedSessions, isLegacyWorkflowRunSession, listSessions, updateSession, getSession, getSessionBySessionKey, RESTART_ACK_META_KEY } from "../sessions/registry.js";
 import { SessionManager, type RouteOptions } from "../sessions/manager.js";
 import { recoverSessionDeliveryStateOnStartup } from "../sessions/callbacks.js";
 import { recoverWorkflowRunReporting } from "../workflows/reporting.js";
@@ -596,6 +596,9 @@ export async function startGateway(
           botToken: slackConfig.botToken,
           allowFrom: slackConfig.allowFrom,
           ignoreOldMessagesOnBoot: slackConfig.ignoreOldMessagesOnBoot,
+          channelPolicy: slackConfig.channelPolicy,
+        }, {
+          hasClaimedSession: (key) => getSessionBySessionKey(key) !== undefined,
         }),
       employee: () => config.connectors.slack?.employee,
     });
@@ -687,7 +690,9 @@ export async function startGateway(
           }
           case "slack": {
             const slackConfig = { ...typeConfig, id } as any;
-            const slack = new SlackConnector(slackConfig);
+            const slack = new SlackConnector(slackConfig, {
+              hasClaimedSession: (key) => getSessionBySessionKey(key) !== undefined,
+            });
             slack.onMessage((msg) => {
               const routeOpts: RouteOptions = {};
               if (employee) {
@@ -812,7 +817,9 @@ export async function startGateway(
             }
             case "slack": {
               const slackConfig = { ...typeConfig, id } as any;
-              const slack = new SlackConnector(slackConfig);
+              const slack = new SlackConnector(slackConfig, {
+                hasClaimedSession: (key) => getSessionBySessionKey(key) !== undefined,
+              });
               slack.onMessage((msg) => {
                 const routeOpts: RouteOptions = {};
                 if (employee) {

@@ -622,6 +622,14 @@ export interface SlackConnectorConfig {
   botToken: string;
   allowFrom?: string | string[];
   ignoreOldMessagesOnBoot?: boolean;
+  /**
+   * "open-threads" (default, legacy) processes any channel thread reply.
+   * "mention" requires an explicit @bot mention for channel roots and new threads;
+   * a valid mention claims its thread durably, so later replies need no repeat mention.
+   * DMs always process normally, while mpim/group-DMs are treated as channels.
+   * Unrecognized runtime values fail closed as "mention".
+   */
+  channelPolicy?: "open-threads" | "mention";
 }
 
 export interface DiscordConnectorConfig {

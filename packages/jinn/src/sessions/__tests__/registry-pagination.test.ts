@@ -170,17 +170,21 @@ describe("portal-slug sessions fold into the direct group", () => {
 describe("archived sessions", () => {
   it("hides archived chats from normal lists and counts but retains them for search", () => {
     const before = reg.getSessionGroupCounts();
+    reg.initDb().prepare("UPDATE sessions SET session_key = ? WHERE id = ?").run("slack:C1:root", "titled-1");
+    expect(reg.getSessionBySessionKey("slack:C1:root")?.id).toBe("titled-1");
 
     expect(reg.archiveSession("titled-1")).toMatchObject({ id: "titled-1", archivedAt: expect.any(String) });
     expect(reg.listSessions().map((session) => session.id)).not.toContain("titled-1");
     expect(reg.listRecentPerGroup(100).map((session) => session.id)).not.toContain("titled-1");
     expect(before.zoe).toBe(1);
     expect(reg.getSessionGroupCounts().zoe).toBeUndefined();
+    expect(reg.getSessionBySessionKey("slack:C1:root")).toBeUndefined();
     expect(reg.searchSessions("budget").map((session) => session.id)).toContain("titled-1");
   });
 
   it("restores archived chats to normal browsing", () => {
     expect(reg.unarchiveSession("titled-1")).toMatchObject({ id: "titled-1", archivedAt: null });
     expect(reg.listSessions().map((session) => session.id)).toContain("titled-1");
+    expect(reg.getSessionBySessionKey("slack:C1:root")?.id).toBe("titled-1");
   });
 });

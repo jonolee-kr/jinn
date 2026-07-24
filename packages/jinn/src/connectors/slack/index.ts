@@ -13,6 +13,10 @@ import { formatResponse, downloadAttachment } from "./format.js";
 import { TMP_DIR } from "../../shared/paths.js";
 import { logger } from "../../shared/logger.js";
 
+type SlackConnectorDeps = {
+  hasClaimedSession?: (sessionKey: string) => boolean;
+};
+
 export class SlackConnector implements Connector {
   name = "slack";
   private app: App;
@@ -24,8 +28,13 @@ export class SlackConnector implements Connector {
   private lastError: string | null = null;
   private channelNameCache = new Map<string, { name: string; cachedAt: number }>();
   private botUserId: string | null = null;
+  private readonly channelPolicy: "open-threads" | "mention";
+  private readonly deps: SlackConnectorDeps;
+  private readonly seenEvents = new Map<string, number>();
   private static CHANNEL_CACHE_TTL_MS = 3600_000; // 1 hour
   private static CHANNEL_CACHE_MAX_ENTRIES = 1000;
+  private static SEEN_EVENT_TTL_MS = 10 * 60_000;
+  private static SEEN_EVENT_MAX_ENTRIES = 500;
 
   private readonly capabilities: ConnectorCapabilities = {
     threading: true,
@@ -57,19 +66,51 @@ export class SlackConnector implements Connector {
     }
   }
 
-  constructor(config: SlackConnectorConfig) {
+  constructor(config: SlackConnectorConfig, deps?: SlackConnectorDeps) {
     this.app = new App({
       token: config.botToken,
       appToken: config.appToken,
       socketMode: true,
     });
     this.ignoreOldMessagesOnBoot = config.ignoreOldMessagesOnBoot !== false;
+    this.deps = deps ?? {};
+    const configuredPolicy = config.channelPolicy as unknown;
+    if (configuredPolicy === undefined || configuredPolicy === "open-threads") {
+      this.channelPolicy = "open-threads";
+    } else if (configuredPolicy === "mention") {
+      this.channelPolicy = "mention";
+    } else {
+      this.channelPolicy = "mention";
+      logger.warn(`Unrecognized Slack channelPolicy ${JSON.stringify(configuredPolicy)}; using "mention"`);
+    }
     const allowFrom = Array.isArray(config.allowFrom)
       ? config.allowFrom
       : typeof config.allowFrom === "string"
         ? config.allowFrom.split(",").map((value) => value.trim()).filter(Boolean)
         : [];
     this.allowedUsers = allowFrom.length > 0 ? new Set(allowFrom) : null;
+  }
+
+  private wasSeen(key: string): boolean {
+    const addedAt = this.seenEvents.get(key);
+    if (addedAt === undefined) return false;
+    if (Date.now() - addedAt <= SlackConnector.SEEN_EVENT_TTL_MS) return true;
+    this.seenEvents.delete(key);
+    return false;
+  }
+
+  private markSeen(key: string): void {
+    const now = Date.now();
+    for (const [seenKey, addedAt] of this.seenEvents) {
+      if (now - addedAt <= SlackConnector.SEEN_EVENT_TTL_MS) break;
+      this.seenEvents.delete(seenKey);
+    }
+    while (this.seenEvents.size >= SlackConnector.SEEN_EVENT_MAX_ENTRIES) {
+      const oldestKey = this.seenEvents.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.seenEvents.delete(oldestKey);
+    }
+    this.seenEvents.set(key, now);
   }
 
   private async resolveChannelName(channelId: string): Promise<string | undefined> {
@@ -96,194 +137,230 @@ export class SlackConnector implements Connector {
     return undefined;
   }
 
-  async start() {
-    this.app.message(async ({ event }) => {
-      logger.info(`[slack] Received message event: user=${(event as any).user} channel=${(event as any).channel} text="${((event as any).text || "").slice(0, 50)}"`);
-      // Skip bot's own messages
-      if ((event as any).bot_id) {
-        logger.info(`[slack] Skipping bot message`);
-        return;
-      }
-      // Skip ghost events from URL unfurls (user=undefined, text="")
-      if (!(event as any).user) {
-        logger.debug(`[slack] Skipping event with no user (likely URL unfurl)`);
-        return;
-      }
-      if (!this.handler) {
-        logger.info(`[slack] No handler registered, dropping message`);
-        return;
-      }
-      if (this.ignoreOldMessagesOnBoot && isOldSlackMessage((event as any).ts, this.bootTimeMs)) {
-        logger.debug(`Ignoring old Slack message ${(event as any).ts}`);
-        return;
-      }
-      if (this.allowedUsers && !this.allowedUsers.has((event as any).user)) {
-        logger.debug(`Ignoring Slack message from unauthorized user ${(event as any).user}`);
-        return;
-      }
+  private async handleMessageEvent(event: any): Promise<void> {
+    logger.info(`[slack] Received message event: user=${event.user} channel=${event.channel} text="${(event.text || "").slice(0, 50)}"`);
+    // Skip bot's own messages
+    if (event.bot_id) {
+      logger.info(`[slack] Skipping bot message`);
+      return;
+    }
+    // Skip ghost events from URL unfurls (user=undefined, text="")
+    if (!event.user) {
+      logger.debug(`[slack] Skipping event with no user (likely URL unfurl)`);
+      return;
+    }
+    if (!this.handler) {
+      logger.info(`[slack] No handler registered, dropping message`);
+      return;
+    }
+    if (this.ignoreOldMessagesOnBoot && isOldSlackMessage(event.ts, this.bootTimeMs)) {
+      logger.debug(`Ignoring old Slack message ${event.ts}`);
+      return;
+    }
+    if (this.allowedUsers && !this.allowedUsers.has(event.user)) {
+      logger.debug(`Ignoring Slack message from unauthorized user ${event.user}`);
+      return;
+    }
 
-      // In channels, only process thread replies (continuing a conversation).
-      // Root channel messages are handled by app_mention instead.
-      if ((event as any).channel_type !== "im" && !(event as any).thread_ts) {
-        logger.debug(`[slack] Skipping root channel message (use @mention instead)`);
-        return;
-      }
-
-      const sessionKey = deriveSessionKey(event as any);
-      const replyContext = buildReplyContext(event as any);
-
-      // Fetch parent message for thread replies so the session has full context
-      let parentContext = "";
-      const threadTs = (event as any).thread_ts;
-      if (threadTs && threadTs !== (event as any).ts) {
-        try {
-          const parentResult = await this.app.client.conversations.replies({
-            channel: (event as any).channel,
-            ts: threadTs,
-            limit: 1,
-            inclusive: true,
-          });
-          const parentMsg = parentResult.messages?.[0];
-          if (parentMsg?.text) {
-            parentContext = `[Thread context — parent message: "${parentMsg.text}"]\n\n`;
-          }
-        } catch (err) {
-          logger.debug(`Failed to fetch parent message: ${err}`);
-        }
-      }
-
-      // Download attachments if present
-      const attachments = [];
-      if ((event as any).files) {
-        for (const file of (event as any).files) {
-          try {
-            const localPath = await downloadAttachment(
-              file.url_private,
-              this.app.client.token!,
-              TMP_DIR,
-            );
-            attachments.push({
-              name: file.name,
-              url: file.url_private,
-              mimeType: file.mimetype,
-              localPath,
-            });
-          } catch (err) {
-            logger.warn(`Failed to download attachment: ${err}`);
-          }
-        }
-      }
-
-      const channelName = await this.resolveChannelName((event as any).channel);
-
-      const msg: IncomingMessage = {
-        connector: this.name,
-        source: "slack",
-        sessionKey,
-        replyContext,
-        messageId: (event as any).ts,
-        channel: (event as any).channel,
-        thread: (event as any).thread_ts,
-        user: (event as any).user,
-        userId: (event as any).user,
-        text: parentContext + ((event as any).text || ""),
-        attachments,
-        raw: event,
-        allowlistEnforced: this.allowedUsers !== null,
-        rawOperatorText: (event as any).text || "",
-        transportMeta: {
-          channelType: ((event as any).channel_type as string) || "channel",
-          team: ((event as any).team as string) || null,
-          channelName: channelName || null,
-        },
-      };
-
-      this.handler(msg);
-    });
-
-    // Handle @mentions in channels
-    this.app.event("app_mention", async ({ event }) => {
-      const userId = event.user;
-      if (!userId) {
-        logger.debug(`[slack] app_mention without user id, ignoring`);
-        return;
-      }
-      logger.info(`[slack] Received app_mention: user=${userId} channel=${event.channel} text="${(event.text || "").slice(0, 50)}"`);
-
-      if (!this.handler) {
-        logger.info(`[slack] No handler registered, dropping mention`);
-        return;
-      }
-      if (this.ignoreOldMessagesOnBoot && isOldSlackMessage(event.ts, this.bootTimeMs)) {
-        logger.debug(`Ignoring old Slack mention ${event.ts}`);
-        return;
-      }
-      if (this.allowedUsers && !this.allowedUsers.has(userId)) {
-        logger.debug(`Ignoring Slack mention from unauthorized user ${userId}`);
-        return;
-      }
-
-      // Strip the @mention from the text
-      const mentionText = (event.text || "").replace(/<@[A-Z0-9]+>/g, "").trim();
-      if (!mentionText) {
-        logger.debug(`[slack] Empty mention text after stripping @, ignoring`);
-        return;
-      }
-
-      const sessionKey = deriveSessionKey(event as any);
-      const replyContext = buildReplyContext(event as any);
-      const channelName = await this.resolveChannelName(event.channel);
-
-      // Download attachments if present
-      const attachments = [];
-      if ((event as any).files) {
-        for (const file of (event as any).files) {
-          try {
-            const localPath = await downloadAttachment(
-              file.url_private,
-              this.app.client.token!,
-              TMP_DIR,
-            );
-            attachments.push({
-              name: file.name,
-              url: file.url_private,
-              mimeType: file.mimetype,
-              localPath,
-            });
-          } catch (err) {
-            logger.warn(`Failed to download attachment: ${err}`);
-          }
-        }
-      }
-
-      const msg: IncomingMessage = {
-        connector: this.name,
-        source: "slack",
-        sessionKey,
-        replyContext,
-        messageId: event.ts,
-        channel: event.channel,
-        thread: (event as any).thread_ts,
-        user: userId,
-        userId,
-        text: mentionText,
-        attachments,
-        raw: event,
-        allowlistEnforced: this.allowedUsers !== null,
-        rawOperatorText: event.text || "",
-        transportMeta: {
-          channelType: (event as any).channel_type || "channel",
-          team: (event as any).team || null,
-          channelName: channelName || null,
-        },
-      };
-
-      this.handler(msg);
-    });
-
+    const isDirectMessage = event.channel_type === "im";
     // In channels, only process thread replies (continuing a conversation).
     // Root channel messages are handled by app_mention instead.
-    // This is added as a post-filter in the existing app.message() handler above.
+    if (!isDirectMessage && (!event.thread_ts || event.thread_ts === event.ts)) {
+      logger.debug(`[slack] Skipping root channel message (use @mention instead)`);
+      return;
+    }
+
+    let sessionKey: string;
+    if (!isDirectMessage) {
+      const deliveryKey = `${event.channel}:${event.ts}`;
+      if (this.wasSeen(deliveryKey)) return;
+
+      if (this.botUserId && (event.text || "").includes(`<@${this.botUserId}>`)) {
+        return;
+      }
+
+      sessionKey = deriveSessionKey(event);
+      if (this.channelPolicy === "mention") {
+        let claimed = false;
+        try {
+          claimed = this.deps.hasClaimedSession?.(sessionKey) ?? false;
+        } catch (err) {
+          logger.warn(`Failed to look up Slack thread claim for ${sessionKey}: ${err}`);
+          return;
+        }
+        if (!claimed) {
+          logger.debug(`Ignoring unclaimed Slack thread ${sessionKey}`);
+          return;
+        }
+      }
+
+      this.markSeen(deliveryKey);
+    } else {
+      sessionKey = deriveSessionKey(event);
+    }
+
+    const replyContext = buildReplyContext(event);
+
+    // Fetch parent message for thread replies so the session has full context
+    let parentContext = "";
+    const threadTs = event.thread_ts;
+    if (threadTs && threadTs !== event.ts) {
+      try {
+        const parentResult = await this.app.client.conversations.replies({
+          channel: event.channel,
+          ts: threadTs,
+          limit: 1,
+          inclusive: true,
+        });
+        const parentMsg = parentResult.messages?.[0];
+        if (parentMsg?.text) {
+          parentContext = `[Thread context — parent message: "${parentMsg.text}"]\n\n`;
+        }
+      } catch (err) {
+        logger.debug(`Failed to fetch parent message: ${err}`);
+      }
+    }
+
+    // Download attachments if present
+    const attachments = [];
+    if (event.files) {
+      for (const file of event.files) {
+        try {
+          const localPath = await downloadAttachment(
+            file.url_private,
+            this.app.client.token!,
+            TMP_DIR,
+          );
+          attachments.push({
+            name: file.name,
+            url: file.url_private,
+            mimeType: file.mimetype,
+            localPath,
+          });
+        } catch (err) {
+          logger.warn(`Failed to download attachment: ${err}`);
+        }
+      }
+    }
+
+    const channelName = await this.resolveChannelName(event.channel);
+
+    const msg: IncomingMessage = {
+      connector: this.name,
+      source: "slack",
+      sessionKey,
+      replyContext,
+      messageId: event.ts,
+      channel: event.channel,
+      thread: event.thread_ts,
+      user: event.user,
+      userId: event.user,
+      text: parentContext + (event.text || ""),
+      attachments,
+      raw: event,
+      allowlistEnforced: this.allowedUsers !== null,
+      rawOperatorText: event.text || "",
+      transportMeta: {
+        channelType: event.channel_type || "channel",
+        team: event.team || null,
+        channelName: channelName || null,
+      },
+    };
+
+    this.handler(msg);
+  }
+
+  private async handleMentionEvent(event: any): Promise<void> {
+    const userId = event.user;
+    if (!userId) {
+      logger.debug(`[slack] app_mention without user id, ignoring`);
+      return;
+    }
+    logger.info(`[slack] Received app_mention: user=${userId} channel=${event.channel} text="${(event.text || "").slice(0, 50)}"`);
+
+    if (!this.handler) {
+      logger.info(`[slack] No handler registered, dropping mention`);
+      return;
+    }
+    if (this.ignoreOldMessagesOnBoot && isOldSlackMessage(event.ts, this.bootTimeMs)) {
+      logger.debug(`Ignoring old Slack mention ${event.ts}`);
+      return;
+    }
+    if (this.allowedUsers && !this.allowedUsers.has(userId)) {
+      logger.debug(`Ignoring Slack mention from unauthorized user ${userId}`);
+      return;
+    }
+
+    // Strip the @mention from the text
+    const mentionText = (event.text || "").replace(/<@[A-Z0-9]+>/g, "").trim();
+    if (!mentionText) {
+      logger.debug(`[slack] Empty mention text after stripping @, ignoring`);
+      return;
+    }
+
+    const deliveryKey = `${event.channel}:${event.ts}`;
+    if (this.wasSeen(deliveryKey)) return;
+    this.markSeen(deliveryKey);
+
+    const sessionKey = deriveSessionKey(event);
+    const replyContext = buildReplyContext(event);
+    const channelName = await this.resolveChannelName(event.channel);
+
+    // Download attachments if present
+    const attachments = [];
+    if (event.files) {
+      for (const file of event.files) {
+        try {
+          const localPath = await downloadAttachment(
+            file.url_private,
+            this.app.client.token!,
+            TMP_DIR,
+          );
+          attachments.push({
+            name: file.name,
+            url: file.url_private,
+            mimeType: file.mimetype,
+            localPath,
+          });
+        } catch (err) {
+          logger.warn(`Failed to download attachment: ${err}`);
+        }
+      }
+    }
+
+    const msg: IncomingMessage = {
+      connector: this.name,
+      source: "slack",
+      sessionKey,
+      replyContext,
+      messageId: event.ts,
+      channel: event.channel,
+      thread: event.thread_ts,
+      user: userId,
+      userId,
+      text: mentionText,
+      attachments,
+      raw: event,
+      allowlistEnforced: this.allowedUsers !== null,
+      rawOperatorText: event.text || "",
+      transportMeta: {
+        channelType: event.channel_type || "channel",
+        team: event.team || null,
+        channelName: channelName || null,
+      },
+    };
+
+    this.handler(msg);
+  }
+
+  async start() {
+    if (this.channelPolicy === "mention" && !this.deps.hasClaimedSession) {
+      logger.warn("Slack channelPolicy \"mention\" has no claimed-session lookup; channel threads will be ignored");
+    }
+    this.app.message(async ({ event }) => this.handleMessageEvent(event as any));
+
+    // Handle @mentions in channels.
+    this.app.event("app_mention", async ({ event }) => this.handleMentionEvent(event as any));
 
     // Fetch bot's own user ID for filtering self-reactions
     try {
