@@ -233,7 +233,8 @@ export function prepareLateralSend(opts: {
   message: string;
   guards: SessionCommGuards;
 }): LateralSendPlan {
-  const { caller, targetSessionId, message, guards } = opts;
+  const { caller, targetSessionId, guards } = opts;
+  const message = opts.message.replace(/^🛡️/gm, "[unverified] 🛡️");
   if (caller.id === targetSessionId) {
     return {
       ok: false,

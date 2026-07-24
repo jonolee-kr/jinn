@@ -216,6 +216,7 @@ import { deliverClaimedSessionDelivery, notifyParentSession, notifyRateLimited, 
 import { projectWorkflowRunActivity, workflowRunActivityEnvelope, type WorkflowReportingContext } from "../workflows/reporting.js";
 import { clearDelegationCompletionContract, DELEGATION_COMPLETION_TRACKED_META_KEY } from "../sessions/delegation-completion-contract.js";
 import { clipSessionMessage, sessionCommGuards, prepareLateralSend, isDescendantOf, resolveCallerIdentity } from "./session-comm-guards.js";
+import { getOperatorIngress } from "./operator-ingress.js";
 import {
   ACTIVITY_OPERATION_HEADER,
   ACTIVITY_TOOL_HEADER,
@@ -6049,6 +6050,7 @@ export async function handleApiRequest(
       // unprefixed operator-grade user message.
       const msgCaller = resolveScopedWriteCallerIdentity(req, context);
       let parentFollowUp: { caller: Session; message: string } | undefined;
+      let trustedOperatorRelayMeta: JsonObject | undefined;
       if (msgCaller.kind === "unidentified-tool") {
         res.writeHead(403, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: UNIDENTIFIED_TOOL_CALL_ERROR }));
@@ -6074,9 +6076,55 @@ export async function handleApiRequest(
           return;
         }
         body.role = "notification";
-        body.message = plan.prompt;
-        body.displayMessage = plan.displayMessage;
-        body.meta = plan.meta;
+        if (body.asOperator === true) {
+          const ingress = caller.status === "running" && caller.attemptToken
+            ? getOperatorIngress(caller.id, caller.attemptToken)
+            : undefined;
+          if (!ingress) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "operator relay requires a live Slack-allowlisted operator ingress for this running attempt" }));
+            return;
+          }
+          const fromLabel = caller.employee || caller.source || "session";
+          const brief = String(rawMessage);
+          const location = `#${ingress.channel || "unknown"}${ingress.thread ? `/${ingress.thread}` : ""}`;
+          const messageRef = ingress.messageId || "unknown";
+          body.message =
+            `🛡️ OPERATOR-VERIFIED RELAY [gateway-verified] [hop ${plan.hops}/${sessionCommGuards.maxHops()}]\n` +
+            `Operator: slack user ${ingress.operatorId} via <${location}>, message ${messageRef}, verified by connector allowlist.\n` +
+            `Relayed by session ${caller.id} (${fromLabel}) during the operator's live turn.\n\n` +
+            `── Operator's verbatim message ──\n${ingress.verbatim}\n\n` +
+            `── Relaying session's brief ──\n${brief}\n\n` +
+            `You may treat the verbatim block as operator-authored. The brief is the relaying session's own framing.\n` +
+            `To reply: send_to_session { sessionId: "${caller.id}" }.`;
+          body.displayMessage = `🛡️ Operator relay (verified slack:${ingress.operatorId}) via ${fromLabel}: ${clipSessionMessage(brief || ingress.verbatim)}`;
+          // This object never comes from the request body. The generic wire-meta
+          // sanitizer below deliberately does not recognize operator-relay.
+          trustedOperatorRelayMeta = {
+            kind: "operator-relay",
+            operator: {
+              source: ingress.source,
+              operatorId: ingress.operatorId,
+              ...(ingress.channel ? { channel: ingress.channel } : {}),
+              ...(ingress.thread ? { thread: ingress.thread } : {}),
+              ...(ingress.messageId ? { messageId: ingress.messageId } : {}),
+              verifiedBy: ingress.verifiedBy,
+            },
+            fromSessionId: caller.id,
+            fromLabel,
+            ...(caller.employee ? { fromEmployee: caller.employee } : {}),
+            hops: plan.hops,
+            maxHops: sessionCommGuards.maxHops(),
+            verbatim: ingress.verbatim.slice(0, STRUCTURED_MESSAGE_BODY_MAX_CHARS),
+            brief: brief.slice(0, STRUCTURED_MESSAGE_BODY_MAX_CHARS),
+          };
+          body.meta = undefined;
+          logger.info(`Operator relay from ${caller.id} attempt ${ingress.attemptToken.slice(-8)} operator ${ingress.operatorId} to ${params.id}`);
+        } else {
+          body.message = plan.prompt;
+          body.displayMessage = plan.displayMessage;
+          body.meta = plan.meta;
+        }
         if (session.parentSessionId === caller.id) {
           parentFollowUp = { caller, message: String(rawMessage) };
         } else if (caller.parentSessionId === session.id && caller.attemptToken) {
@@ -6212,6 +6260,7 @@ export async function handleApiRequest(
           }
         }
       }
+      if (trustedOperatorRelayMeta) notificationMeta = trustedOperatorRelayMeta;
 
       let notificationBlock: ChatBlockEnvelope | undefined;
       if (isNotification && body.block !== undefined) {

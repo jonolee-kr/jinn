@@ -45,6 +45,7 @@ import { cleanupMcpConfigFile } from "../mcp/resolver.js";
 import { handleRateLimit } from "./rate-limit-handler.js";
 import { resolveEngineRunMcp } from "./engine-run-mcp.js";
 import { reconcileWorkItem } from "../work-items/reconcile.js";
+import { clearOperatorIngress, recordOperatorIngress } from "../gateway/operator-ingress.js";
 
 export interface RouteOptions {
   employee?: Employee;
@@ -375,6 +376,22 @@ export class SessionManager {
       if (!startedAttempt?.attemptToken) return;
       session = startedAttempt;
       attemptToken = startedAttempt.attemptToken;
+      if (msg.source === "slack" && msg.allowlistEnforced === true && typeof msg.rawOperatorText === "string") {
+        recordOperatorIngress({
+          source: "slack",
+          operatorId: msg.userId,
+          connectorId: msg.connector,
+          channel: msg.channel,
+          ...(msg.thread ? { thread: msg.thread } : {}),
+          ...(msg.messageId ? { messageId: msg.messageId } : {}),
+          verbatim: msg.rawOperatorText,
+          verifiedBy: "connector-allowlist",
+          sessionId: session.id,
+          attemptToken,
+          mintedAt: Date.now(),
+        });
+        logger.info(`Minted operator ingress for session ${session.id} attempt ${attemptToken.slice(-8)} operator ${msg.userId}`);
+      }
 
       // If we previously switched to GPT while Claude was rate-limited, inject a sync transcript
       // so Claude can resume with full context when it comes back online.
@@ -839,6 +856,7 @@ export class SessionManager {
         await connector.removeReaction(target, "hourglass_flowing_sand").catch(() => {});
       }
     } finally {
+      if (attemptToken) clearOperatorIngress(session.id);
       // Clean up temp attachment files downloaded from Slack
       for (const filePath of attachments) {
         try {
