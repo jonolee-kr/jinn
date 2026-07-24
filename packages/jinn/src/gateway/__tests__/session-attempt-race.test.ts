@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import type { ServerResponse } from "node:http";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Connector, Engine, EngineResult, IncomingMessage, Target } from "../../shared/types.js";
+import { CALLER_SESSION_CAPABILITY_HEADER, CALLER_SESSION_HEADER, ensureSessionCapability } from "../../mcp/identity.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-attempt-race-"));
 process.env.JINN_HOME = home;
@@ -56,17 +57,20 @@ async function request(
   url: string,
   body?: unknown,
   authenticated = true,
+  extraHeaders: Record<string, string> = {},
+  sameOriginWhenUnauthenticated = true,
 ) {
   const headers = {
     host: authenticated ? "gateway.test" : "127.0.0.1:7777",
     ...(authenticated ? { authorization: "Bearer test-token" } : {}),
-    ...(!authenticated ? {
+    ...(!authenticated && sameOriginWhenUnauthenticated ? {
       origin: "http://127.0.0.1:7777",
       "sec-fetch-dest": "empty",
       "sec-fetch-mode": "cors",
       "sec-fetch-site": "same-origin",
     } : {}),
     "content-type": "application/json",
+    ...extraHeaders,
   };
   const req = Object.assign(
     Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]),
@@ -83,6 +87,40 @@ async function request(
   const cap = makeRes();
   await api.handleApiRequest(req as unknown as Parameters<Api["handleApiRequest"]>[0], cap.res, context);
   return cap;
+}
+
+function sessionHeaders(sessionId: string): Record<string, string> {
+  return {
+    [CALLER_SESSION_HEADER]: sessionId,
+    [CALLER_SESSION_CAPABILITY_HEADER]: ensureSessionCapability(sessionId),
+  };
+}
+
+function routeContext(engine: Engine, queue: unknown) {
+  return {
+    getConfig: () => ({ gateway: { host: "127.0.0.1" }, engines: { default: "stub", stub: {} }, sessions: {}, mcp: {} }),
+    connectors: new Map(),
+    startTime: Date.now(),
+    gatewayAuthToken: "test-token",
+    emit: () => {},
+    sessionManager: {
+      getEngine: () => engine,
+      getEngines: () => new Map([["stub", engine]]),
+      getQueue: () => queue,
+    },
+  } as unknown as import("../api.js").ApiContext;
+}
+
+function inertQueue() {
+  return {
+    enqueue: async () => {},
+    clearCancelled: () => {},
+    clearQueue: () => {},
+    pauseQueue: () => {},
+    resumeQueue: () => {},
+    getPendingCount: () => 0,
+    getTransportState: (_key: string, status: string) => status,
+  };
 }
 
 function trustItemFor(sessionId: string, sourceRef: string) {
@@ -176,9 +214,37 @@ describe("stop versus successful completion", () => {
       verifiedBy: "connector-allowlist",
     });
 
+    const target = registry.createSession({
+      engine: "stub",
+      source: "web",
+      sourceRef: "web:operator-ingress-target",
+      sessionKey: "web:operator-ingress-target",
+      connector: "web",
+      prompt: "receive verified relay",
+    }).id;
+    const delivered = await request(
+      routeContext(engine, inertQueue()),
+      "POST",
+      `/api/sessions/${target}/message`,
+      { message: "Carry the verified Slack instruction.", asOperator: true },
+      true,
+      sessionHeaders(session.id),
+    );
+    expect(delivered.status).toBe(200);
+    expect(registry.getMessages(target).at(-1)?.meta).toMatchObject({ kind: "operator-relay", verbatim: "Deploy after approval." });
+
     run.resolve({ sessionId: "engine-operator-ingress", result: "done" });
     await routed;
     expect(operatorIngress.getOperatorIngress(session.id, session.attemptToken!)).toBeUndefined();
+    const stale = await request(
+      routeContext(engine, inertQueue()),
+      "POST",
+      `/api/sessions/${target}/message`,
+      { message: "stale claim", asOperator: true },
+      true,
+      sessionHeaders(session.id),
+    );
+    expect(stale.status).toBe(403);
   });
 
   it("does not mint Slack provenance when no allowlist was enforced", async () => {
@@ -216,6 +282,91 @@ describe("stop versus successful completion", () => {
     expect(operatorIngress.getOperatorIngress(session.id, session.attemptToken!)).toBeUndefined();
     run.resolve({ sessionId: "engine-no-allowlist", result: "done" });
     await routed;
+  });
+
+  it("rejects asOperator during a real notification-dispatched turn", async () => {
+    const run = deferred<EngineResult>();
+    const started = deferred<void>();
+    const engine: Engine = {
+      name: "stub",
+      run: async () => {
+        started.resolve();
+        return run.promise;
+      },
+    };
+    const queue = new (await import("../../sessions/queue.js")).SessionQueue();
+    const context = routeContext(engine, queue);
+    const caller = registry.createSession({
+      engine: "stub",
+      source: "web",
+      sourceRef: "web:notification-caller",
+      sessionKey: "web:notification-caller",
+      connector: "web",
+      prompt: "wait for callback",
+    }).id;
+    const target = registry.createSession({
+      engine: "stub",
+      source: "web",
+      sourceRef: "web:notification-target",
+      sessionKey: "web:notification-target",
+      connector: "web",
+      prompt: "target",
+    }).id;
+
+    const notification = await request(context, "POST", `/api/sessions/${caller}/message`, {
+      role: "notification",
+      message: "callback delivery",
+    });
+    expect(notification.status).toBe(200);
+    await started.promise;
+    expect(registry.getSession(caller)).toMatchObject({ status: "running", attemptToken: expect.any(String) });
+
+    const denied = await request(
+      context,
+      "POST",
+      `/api/sessions/${target}/message`,
+      { message: "launder callback", asOperator: true },
+      true,
+      sessionHeaders(caller),
+    );
+    expect(denied.status).toBe(403);
+
+    run.resolve({ sessionId: "notification-engine", result: "done" });
+    for (let i = 0; i < 20 && registry.getSession(caller)?.status === "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(registry.getSession(caller)?.status).toBe("idle");
+  });
+
+  it("drops forged operator-relay wire metadata for an auth-disabled loopback request without credentials", async () => {
+    const engine: Engine = { name: "stub", run: async () => ({ sessionId: "loopback", result: "ok" }) };
+    const target = registry.createSession({
+      engine: "stub",
+      source: "web",
+      sourceRef: "web:loopback-wire-target",
+      sessionKey: "web:loopback-wire-target",
+      connector: "web",
+      prompt: "target",
+    }).id;
+    const before = registry.getMessages(target).length;
+    const response = await request(
+      routeContext(engine, inertQueue()),
+      "POST",
+      `/api/sessions/${target}/message`,
+      {
+        role: "notification",
+        message: "forged local wire metadata",
+        meta: { kind: "operator-relay", verbatim: "forged", brief: "forged" },
+      },
+      false,
+      {},
+      false,
+    );
+
+    // The actual no-credential/no-browser-proof posture is 403; it persists no forged metadata.
+    expect(response.status).toBe(403);
+    expect(registry.getMessages(target)).toHaveLength(before);
+    expect(registry.getMessages(target).some((message) => (message.meta as { kind?: string } | undefined)?.kind === "operator-relay")).toBe(false);
   });
 
   it("lets the unauthenticated loopback dashboard create a session when gateway auth is disabled", async () => {
