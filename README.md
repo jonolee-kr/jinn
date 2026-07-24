@@ -285,7 +285,7 @@ mcp:
 
 connectors:
   slack:
-    shareSessionInChannel: false
+    channelPolicy: open-threads # default; use "mention" for mention-claimed threads
     ignoreOldMessagesOnBoot: true
 
 sessions:
