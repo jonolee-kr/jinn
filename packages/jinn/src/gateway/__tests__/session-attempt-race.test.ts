@@ -14,12 +14,14 @@ type Registry = typeof import("../../sessions/registry.js");
 type Store = typeof import("../../work-items/store.js");
 type Reconcile = typeof import("../../work-items/reconcile.js");
 type Manager = typeof import("../../sessions/manager.js");
+type OperatorIngress = typeof import("../operator-ingress.js");
 
 let api: Api;
 let registry: Registry;
 let store: Store;
 let reconcile: Reconcile;
 let managerModule: Manager;
+let operatorIngress: OperatorIngress;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -118,6 +120,7 @@ beforeAll(async () => {
   store = await import("../../work-items/store.js");
   reconcile = await import("../../work-items/reconcile.js");
   managerModule = await import("../../sessions/manager.js");
+  operatorIngress = await import("../operator-ingress.js");
   registry.initDb();
 });
 
@@ -127,6 +130,94 @@ beforeEach(() => {
 });
 
 describe("stop versus successful completion", () => {
+  it("mints Slack provenance from an enforced allowlist for only the live engine attempt, then clears it on settle", async () => {
+    const run = deferred<EngineResult>();
+    const started = deferred<void>();
+    const engine: Engine = {
+      name: "stub",
+      run: async () => {
+        started.resolve();
+        return run.promise;
+      },
+    };
+    const manager = new managerModule.SessionManager(
+      { gateway: {}, engines: { default: "stub", stub: {} }, sessions: {}, mcp: {} } as never,
+      new Map([["stub", engine]]),
+    );
+    const msg: IncomingMessage = {
+      connector: "slack",
+      source: "slack",
+      sessionKey: "slack:operator-ingress:mint",
+      replyContext: {},
+      messageId: "1710000000.000200",
+      channel: "Cverified",
+      thread: "1710000000.000100",
+      user: "Jonathan",
+      userId: "Uverified",
+      text: "[Thread context — parent message: \"prior\"]\n\nDeploy after approval.",
+      rawOperatorText: "Deploy after approval.",
+      allowlistEnforced: true,
+      attachments: [],
+      raw: {},
+    };
+
+    const routed = manager.route(msg, connectorStub());
+    await started.promise;
+    const session = registry.getSessionBySessionKey(msg.sessionKey)!;
+    expect(session.attemptToken).toBeTruthy();
+    expect(operatorIngress.getOperatorIngress(session.id, session.attemptToken!)).toMatchObject({
+      source: "slack",
+      operatorId: "Uverified",
+      connectorId: "slack",
+      channel: "Cverified",
+      thread: "1710000000.000100",
+      messageId: "1710000000.000200",
+      verbatim: "Deploy after approval.",
+      verifiedBy: "connector-allowlist",
+    });
+
+    run.resolve({ sessionId: "engine-operator-ingress", result: "done" });
+    await routed;
+    expect(operatorIngress.getOperatorIngress(session.id, session.attemptToken!)).toBeUndefined();
+  });
+
+  it("does not mint Slack provenance when no allowlist was enforced", async () => {
+    const run = deferred<EngineResult>();
+    const started = deferred<void>();
+    const engine: Engine = {
+      name: "stub",
+      run: async () => {
+        started.resolve();
+        return run.promise;
+      },
+    };
+    const manager = new managerModule.SessionManager(
+      { gateway: {}, engines: { default: "stub", stub: {} }, sessions: {}, mcp: {} } as never,
+      new Map([["stub", engine]]),
+    );
+    const msg: IncomingMessage = {
+      connector: "slack",
+      source: "slack",
+      sessionKey: "slack:operator-ingress:no-allowlist",
+      replyContext: {},
+      channel: "Cunverified",
+      user: "operator",
+      userId: "Uunverified",
+      text: "Unconfigured allowlist.",
+      rawOperatorText: "Unconfigured allowlist.",
+      allowlistEnforced: false,
+      attachments: [],
+      raw: {},
+    };
+
+    const routed = manager.route(msg, connectorStub());
+    await started.promise;
+    const session = registry.getSessionBySessionKey(msg.sessionKey)!;
+    expect(operatorIngress.getOperatorIngress(session.id, session.attemptToken!)).toBeUndefined();
+    run.resolve({ sessionId: "engine-no-allowlist", result: "done" });
+    await routed;
+  });
+
   it("lets the unauthenticated loopback dashboard create a session when gateway auth is disabled", async () => {
     const engine: Engine = {
       name: "codex",
