@@ -20,6 +20,7 @@ import {
   getEngineSessionRef,
   getSession,
   getSessionBySessionKey,
+  getRoutableSessionBySessionKey,
   getMessages,
   insertMessage,
   recordEngineSessionId,
@@ -171,7 +172,7 @@ export class SessionManager {
   async route(msg: IncomingMessage, connector: Connector, opts: RouteOptions = {}): Promise<{ sessionId: string } | void> {
     if (await this.handleCommand(msg, connector)) return;
 
-    let session = getSessionBySessionKey(msg.sessionKey);
+    let session = getRoutableSessionBySessionKey(msg.sessionKey);
     if (!session) {
       session = createSession({
         engine: opts.engine ?? opts.employee?.engine ?? this.config.engines.default,

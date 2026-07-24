@@ -1530,8 +1530,17 @@ export function getSessionBySourceRef(sourceRef: string): Session | undefined {
   return getSessionBySessionKey(sourceRef);
 }
 
-/** Archived sessions are historical and cannot receive new routed input. */
 export function getSessionBySessionKey(sessionKey: string): Session | undefined {
+  const db = initDb();
+  const row = db.prepare('SELECT * FROM sessions WHERE session_key = ? ORDER BY last_activity DESC LIMIT 1').get(sessionKey) as Record<string, unknown> | undefined;
+  return row ? rowToSession(row) : undefined;
+}
+
+/**
+ * Routing semantics only: archived sessions cannot receive new routed input.
+ * Identity, idempotency, and audit lookups must use getSessionBySessionKey().
+ */
+export function getRoutableSessionBySessionKey(sessionKey: string): Session | undefined {
   const db = initDb();
   const row = db.prepare('SELECT * FROM sessions WHERE session_key = ? AND archived_at IS NULL ORDER BY last_activity DESC LIMIT 1').get(sessionKey) as Record<string, unknown> | undefined;
   return row ? rowToSession(row) : undefined;
