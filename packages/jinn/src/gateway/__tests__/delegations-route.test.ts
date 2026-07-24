@@ -726,6 +726,25 @@ describe("POST /api/delegations — the transaction (happy paths)", () => {
     expect(reg.listSessions().length).toBe(beforeSessions + 1);
   });
 
+  it("replays an archived delegation idempotency receipt", async () => {
+    const beforeItems = workItemCount();
+    const request = { engine: "codex", task: "Archived receipt", idempotencyKey: "delegate-archived-receipt" };
+
+    const first = await call("POST", "/api/delegations", request);
+    expect(first.status).toBe(201);
+    expect(reg.archiveSession(first.body.sessionId)).toMatchObject({ id: first.body.sessionId, archivedAt: expect.any(String) });
+
+    const replay = await call("POST", "/api/delegations", request);
+
+    expect(replay.status).toBe(200);
+    expect(replay.body).toMatchObject({
+      workItemId: first.body.workItemId,
+      sessionId: first.body.sessionId,
+      replayed: true,
+    });
+    expect(workItemCount()).toBe(beforeItems + 1);
+  });
+
   it("passes managed attachments through to the delegated child engine turn", async () => {
     const filePath = path.join(tmpHome, "delegation-context.txt");
     fs.writeFileSync(filePath, "delegated context");
