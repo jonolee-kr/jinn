@@ -185,19 +185,19 @@ describe("recursive descendants", () => {
     ]);
   });
 
-  it("claims a session for the first active Todo that reaches it", () => {
-    const shared = session("s1", { workItemId: "TODO-1" });
-    const graph = buildOperationsGraph(
-      sources(
-        [todo("TODO-1", "executing"), todo("TODO-2", "blocked")],
-        [shared],
-        { "TODO-1": [shared], "TODO-2": [shared] },
-      ),
-    );
+  // The store keeps ONE work_item_id per session, so this input cannot come out
+  // of the DB — it can only be hand-built. The tie still has to break on the
+  // session's own link, not on which Todo happened to sort first.
+  it("de-duplicates a session listed under two Todos, resolving on its own link", () => {
+    const shared = session("s1", { workItemId: "TODO-2" });
+    const links = { "TODO-1": [shared], "TODO-2": [shared] };
+    const items = [todo("TODO-1", "executing"), todo("TODO-2", "blocked")];
 
-    expect(graph.sessions).toHaveLength(1);
-    expect(graph.sessions[0]!.rootId).toBe("TODO-1");
-    expect(graph.roots.map((root) => root.sessionCount)).toEqual([1, 0]);
+    for (const workItems of [items, [...items].reverse()]) {
+      const graph = buildOperationsGraph(sources(workItems, [shared], links));
+      expect(graph.sessions).toHaveLength(1);
+      expect(graph.sessions[0]!.rootId).toBe("TODO-2");
+    }
   });
 
   it("projects only dashboard fields — no transcript, transport or engine-session data", () => {
@@ -320,8 +320,9 @@ describe("orphan reattachment", () => {
 
   it("never draws an edge into another root's subtree", () => {
     const first = session("s1", { workItemId: "TODO-1" });
-    // Linked to TODO-2 but parented under TODO-1's session — the edge must stay
-    // inside TODO-2's group.
+    // Linked to TODO-2 but parented under TODO-1's session. The direct link
+    // wins, so s2 roots under TODO-2 and reattaches there — its real parent is
+    // in a different group, so no edge may cross into it.
     const second = session("s2", { workItemId: "TODO-2", parentSessionId: "s1" });
     const graph = buildOperationsGraph(
       sources(
@@ -331,11 +332,84 @@ describe("orphan reattachment", () => {
       ),
     );
 
-    // TODO-1's recursion claims s2 as a descendant before TODO-2 is reached.
     expect(graph.sessions.map((node) => [node.id, node.rootId, node.parentId])).toEqual([
       ["s1", "TODO-1", "TODO-1"],
-      ["s2", "TODO-1", "s1"],
+      ["s2", "TODO-2", "TODO-2"],
     ]);
+    expect(graph.sessions[1]!.parentSessionId).toBe("s1");
+  });
+});
+
+/**
+ * The ENG-1 round-2 blocker. A global visited set plus ledger-order iteration
+ * let whichever Todo sorted first swallow a descendant that carried its OWN
+ * work-item link, leaving the rightful Todo rendered empty. Attribution must be
+ * a function of the data, not of `rank`/`updated_at`.
+ */
+describe("attribution is independent of Todo order", () => {
+  const permutations = <T,>(items: readonly T[]): T[][] =>
+    items.length <= 1
+      ? [[...items]]
+      : items.flatMap((item, index) =>
+          permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]),
+        );
+
+  it("gives a directly-linked descendant to its own Todo, not the one that sorts first", () => {
+    const lead = session("s1", { workItemId: "TODO-1" });
+    const owned = session("s2", { workItemId: "TODO-2", parentSessionId: "s1" });
+    const links = { "TODO-1": [lead], "TODO-2": [owned] };
+    const items = [todo("TODO-1", "executing"), todo("TODO-2", "blocked")];
+
+    const forward = buildOperationsGraph(sources(items, [lead, owned], links));
+    const reversed = buildOperationsGraph(sources([...items].reverse(), [lead, owned], links));
+
+    const owners = (g: ReturnType<typeof buildOperationsGraph>) =>
+      Object.fromEntries(g.sessions.map((node) => [node.id, node.rootId]));
+    expect(owners(forward)).toEqual({ s1: "TODO-1", s2: "TODO-2" });
+    expect(owners(reversed)).toEqual({ s1: "TODO-1", s2: "TODO-2" });
+
+    // Neither Todo renders empty — the symptom the blocker described.
+    for (const graph of [forward, reversed]) {
+      expect(graph.roots.every((root) => root.sessionCount === 1)).toBe(true);
+    }
+  });
+
+  it("produces identical attribution for every ordering of a mixed ledger", () => {
+    // s1 -> TODO-1 (direct); s2 inherits from s1; s3 -> TODO-3 (direct) but is
+    // a descendant of s2; s4 inherits from s3 and must follow it to TODO-3.
+    const s1 = session("s1", { workItemId: "TODO-1" });
+    const s2 = session("s2", { parentSessionId: "s1" });
+    const s3 = session("s3", { workItemId: "TODO-3", parentSessionId: "s2" });
+    const s4 = session("s4", { parentSessionId: "s3" });
+    const all = [s1, s2, s3, s4];
+    const links = { "TODO-1": [s1], "TODO-2": [], "TODO-3": [s3] };
+    const items = [
+      todo("TODO-1", "executing"),
+      todo("TODO-2", "in_review"),
+      todo("TODO-3", "escalated"),
+    ];
+
+    const expected = { s1: "TODO-1", s2: "TODO-1", s3: "TODO-3", s4: "TODO-3" };
+    const orderings = permutations(items);
+    expect(orderings).toHaveLength(6);
+
+    for (const workItems of orderings) {
+      const graph = buildOperationsGraph(sources(workItems, all, links));
+      expect(Object.fromEntries(graph.sessions.map((n) => [n.id, n.rootId]))).toEqual(expected);
+      expect(graph.sessions).toHaveLength(4);
+    }
+  });
+
+  it("keeps a live descendant with its own link out of the unassigned bucket", () => {
+    const lead = session("s1", { workItemId: "TODO-1" });
+    const owned = session("s2", { workItemId: "TODO-2", parentSessionId: "s1", status: "running" });
+    const items = [todo("TODO-2", "blocked"), todo("TODO-1", "executing")];
+    const graph = buildOperationsGraph(
+      sources(items, [lead, owned], { "TODO-1": [lead], "TODO-2": [owned] }),
+    );
+
+    expect(graph.roots.map((root) => root.id)).toEqual(["TODO-2", "TODO-1"]);
+    expect(graph.sessions.find((node) => node.id === "s2")!.rootId).toBe("TODO-2");
   });
 });
 

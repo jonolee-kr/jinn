@@ -147,26 +147,56 @@ function unassignedRoot(sessionCount: number): OperationsRootNode {
 
 /** Breadth-first descendant walk from `seeds`. `visited` is shared across every
  *  root, so a session belongs to exactly one subtree and a `parentSessionId`
- *  cycle terminates instead of looping forever. */
+ *  cycle terminates instead of looping forever. `ownedElsewhere` stops the walk
+ *  from swallowing a session that carries its own direct Todo link — that one is
+ *  claimed by its own root, whatever order the roots are processed in. */
 function collectSubtree(
   seeds: readonly Session[],
   childrenByParent: ReadonlyMap<string, Session[]>,
   visited: Set<string>,
+  ownedElsewhere: (sessionId: string) => boolean,
 ): Session[] {
   const queue: Session[] = [];
   for (const seed of seeds) {
-    if (visited.has(seed.id)) continue;
+    // Seeds are checked too: a session listed under a Todo that pass 1 assigned
+    // to a different root belongs to that root, not to whoever iterates first.
+    if (visited.has(seed.id) || ownedElsewhere(seed.id)) continue;
     visited.add(seed.id);
     queue.push(seed);
   }
   for (let i = 0; i < queue.length; i++) {
     for (const child of childrenByParent.get(queue[i]!.id) ?? []) {
-      if (visited.has(child.id)) continue;
+      if (visited.has(child.id) || ownedElsewhere(child.id)) continue;
       visited.add(child.id);
       queue.push(child);
     }
   }
   return queue;
+}
+
+/**
+ * Pass 1 of attribution: the session -> Todo map implied by DIRECT work-item
+ * links, resolved for every active Todo before any descent happens.
+ *
+ * `sessions.work_item_id` holds at most one Todo, so a session normally appears
+ * in exactly one Todo's link list. If a hand-built map lists it twice, the tie
+ * breaks on the session's own `workItemId` rather than on ledger order — so
+ * attribution never depends on how the Todo ledger happens to sort.
+ */
+function resolveDirectOwners(
+  activeItems: readonly WorkItem[],
+  linkedByTodo: ReadonlyMap<string, readonly Session[]>,
+): Map<string, string> {
+  const owners = new Map<string, string>();
+  for (const item of activeItems) {
+    for (const session of linkedByTodo.get(item.id) ?? []) {
+      const existing = owners.get(session.id);
+      if (existing === undefined || session.workItemId === item.id) {
+        owners.set(session.id, item.id);
+      }
+    }
+  }
+  return owners;
 }
 
 function indexChildren(universe: ReadonlyMap<string, Session>): Map<string, Session[]> {
@@ -182,8 +212,14 @@ function indexChildren(universe: ReadonlyMap<string, Session>): Map<string, Sess
 }
 
 /**
- * Assemble the dashboard graph. Deterministic: roots follow `workItems` order
- * and sessions follow discovery order within each root.
+ * Assemble the dashboard graph.
+ *
+ * ATTRIBUTION CONTRACT: a session's `rootId` is a function of the data alone,
+ * never of ledger order. A direct `workItemId` link always beats inherited
+ * descent, and a session with no direct link belongs to its nearest
+ * directly-linked ancestor — of which it has exactly one, since a session has
+ * exactly one `parentSessionId`. Reordering `workItems` cannot move a session
+ * between roots; it only changes the order roots are rendered in.
  */
 export function buildOperationsGraph(sources: OperationsGraphSources): OperationsGraph {
   const nodeCap = Math.max(0, sources.nodeCap ?? OPERATIONS_NODE_CAP);
@@ -235,9 +271,23 @@ export function buildOperationsGraph(sources: OperationsGraphSources): Operation
     }
   };
 
-  for (const item of sources.workItems) {
-    if (!ACTIVE_TODO_STATUSES.has(item.status)) continue;
-    const claimed = collectSubtree(sources.linkedByTodo.get(item.id) ?? [], childrenByParent, visited);
+  // Two passes, so a Todo can never absorb a session that belongs to another.
+  // Pass 1 resolves every DIRECT link up front; pass 2 descends, and descent
+  // stops at any session pass 1 already assigned to a different root.
+  const activeItems = sources.workItems.filter((item) => ACTIVE_TODO_STATUSES.has(item.status));
+  const directOwners = resolveDirectOwners(activeItems, sources.linkedByTodo);
+  const ownedByAnotherRoot = (rootId: string) => (sessionId: string): boolean => {
+    const owner = directOwners.get(sessionId);
+    return owner !== undefined && owner !== rootId;
+  };
+
+  for (const item of activeItems) {
+    const claimed = collectSubtree(
+      sources.linkedByTodo.get(item.id) ?? [],
+      childrenByParent,
+      visited,
+      ownedByAnotherRoot(item.id),
+    );
     emitGroup((count) => todoRoot(item, count), claimed);
   }
 
@@ -246,7 +296,12 @@ export function buildOperationsGraph(sources: OperationsGraphSources): Operation
   const liveSeeds = sources.sessions.filter(
     (session) => LIVE_SESSION_STATUSES.has(session.status) && !visited.has(session.id),
   );
-  const liveOrphans = collectSubtree(liveSeeds, childrenByParent, visited);
+  const liveOrphans = collectSubtree(
+    liveSeeds,
+    childrenByParent,
+    visited,
+    ownedByAnotherRoot(UNASSIGNED_ROOT_ID),
+  );
   if (liveOrphans.length > 0) emitGroup(unassignedRoot, liveOrphans);
 
   return { roots, sessions, nodeCap, truncated: omitted > 0, omitted };

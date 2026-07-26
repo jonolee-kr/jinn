@@ -98,7 +98,17 @@ beforeAll(async () => {
     prompt: "Implement the Operations dashboard end to end",
   });
   store.linkSession(executing.id, lead.id);
-  registry.updateSession(lead.id, { status: "running" });
+  // Populate the row with exactly the things the dashboard must NOT emit, so
+  // the allowlist assertion below is exercised against real data rather than a
+  // sparse fixture that would pass vacuously.
+  registry.insertMessage(lead.id, "user", "SECRET-TRANSCRIPT-BODY do not leak");
+  registry.insertMessage(lead.id, "assistant", "SECRET-ASSISTANT-REPLY do not leak");
+  registry.updateSession(lead.id, {
+    status: "running",
+    engineSessionId: "SECRET-ENGINE-SESSION-ID",
+    transportMeta: { slackToken: "SECRET-TRANSPORT-TOKEN" },
+    lastError: "SECRET-LAST-ERROR",
+  });
 
   const child = registry.createSession({
     engine: "codex",
@@ -122,15 +132,41 @@ beforeAll(async () => {
   registry.updateSession(unclaimed.id, { status: "running" });
 });
 
-describe("auth posture", () => {
-  it("requires gateway auth, exactly like the neighbouring session routes", () => {
-    expect(auth.authRequiredForRequest("GET", "/api/operations/graph")).toBe(true);
-    expect(auth.authRequiredForRequest("GET", "/api/sessions")).toBe(true);
+/**
+ * The gateway gates HTTP in server.ts:1111-1114 as:
+ *
+ *   authRequiredNow() && authRequiredForRequest(method, pathname)
+ *     && !authenticateGatewayRequest(req, token, home).ok   -> 401
+ *
+ * `gate()` below composes the two REAL auth functions the same way, so this
+ * covers the middleware decision for `/api/operations/graph`. What it does NOT
+ * cover: that server.ts still wires those functions in (no gateway is booted
+ * here) — that wiring is shared by every /api route, not specific to ENG-1.
+ */
+describe("gateway auth middleware decision", () => {
+  const TOKEN = "operations-test-token";
+  const gate = (method: string, pathname: string, headers: Record<string, string> = {}) => {
+    if (!auth.authRequiredForRequest(method, pathname)) return "allowed-unauthenticated";
+    const req = { headers, socket: { remoteAddress: "127.0.0.1" } } as never;
+    return auth.authenticateGatewayRequest(req, TOKEN, process.env.JINN_HOME).ok ? "allowed" : 401;
+  };
+
+  it("rejects an unauthenticated request with 401", () => {
+    expect(gate("GET", "/api/operations/graph")).toBe(401);
   });
 
-  it("adds no unauthenticated bypass for any method", () => {
+  it("rejects a wrong bearer token with 401", () => {
+    expect(gate("GET", "/api/operations/graph", { authorization: "Bearer wrong" })).toBe(401);
+  });
+
+  it("admits the operator's valid bearer token", () => {
+    expect(gate("GET", "/api/operations/graph", { authorization: `Bearer ${TOKEN}` })).toBe("allowed");
+  });
+
+  it("gates identically to the neighbouring /api/sessions route, for every method", () => {
     for (const method of ["GET", "POST", "PUT", "DELETE"]) {
-      expect(auth.authRequiredForRequest(method, "/api/operations/graph")).toBe(true);
+      expect(gate(method, "/api/operations/graph")).toBe(gate(method, "/api/sessions"));
+      expect(gate(method, "/api/operations/graph")).toBe(401);
     }
   });
 });
@@ -170,34 +206,70 @@ describe("GET /api/operations/graph", () => {
     expect(adopted[0].status).toBe("running");
   });
 
-  it("carries exactly the dashboard fields — no transcripts, no secrets", async () => {
+  // What this proves: every emitted session node carries EXACTLY the allowlisted
+  // dashboard keys and nothing else. Because the key set is asserted exhaustively
+  // against a row that really does hold a transcript, an engine session id,
+  // transport metadata and a last-error string, no such field can be present.
+  //
+  // What it deliberately does NOT claim: that the payload is free of sensitive
+  // *content*. `promptExcerpt` is emitted by design — `/api/sessions` already
+  // serves the whole session, promptExcerpt included, to this same authenticated
+  // audience, so Operations adds no exposure. Prompt redaction, if wanted, is a
+  // cross-endpoint decision, not something this route can assert alone.
+  it("emits an exact allowlist of dashboard keys — no transcript, transport or engine internals", async () => {
     const { body } = await request("/api/operations/graph");
 
     expect(Object.keys(body).sort()).toEqual(["nodeCap", "omitted", "roots", "sessions", "truncated"]);
     expect(body.truncated).toBe(false);
     expect(body.omitted).toBe(0);
     expect(body.nodeCap).toBe(500);
+
+    const ALLOWED_SESSION_KEYS = [
+      "employee",
+      "engine",
+      "id",
+      "lastActivity",
+      "model",
+      "parentId",
+      "parentSessionId",
+      "promptExcerpt",
+      "rootId",
+      "status",
+      "title",
+      "totalCost",
+      "totalTurns",
+      "workItemId",
+    ];
+    expect(body.sessions.length).toBeGreaterThan(0);
     for (const node of body.sessions) {
-      expect(Object.keys(node).sort()).toEqual([
-        "employee",
-        "engine",
+      expect(Object.keys(node).sort()).toEqual(ALLOWED_SESSION_KEYS);
+    }
+
+    // Non-vacuity: the stored row really does hold each secret, so the payload
+    // omitting them is a property of the projection, not of an empty fixture.
+    const stored = registry.getSession(body.sessions[0].id)!;
+    expect(stored.engineSessionId).toBe("SECRET-ENGINE-SESSION-ID");
+    expect(stored.transportMeta).toEqual({ slackToken: "SECRET-TRANSPORT-TOKEN" });
+    expect(stored.lastError).toBe("SECRET-LAST-ERROR");
+    expect(registry.getMessages(stored.id).map((m) => m.content).join()).toContain("SECRET-TRANSCRIPT-BODY");
+    expect(JSON.stringify(body)).not.toContain("SECRET-");
+  });
+
+  it("emits an exact allowlist of root keys", async () => {
+    const { body } = await request("/api/operations/graph");
+
+    for (const root of body.roots) {
+      expect(Object.keys(root).sort()).toEqual([
+        "assignee",
+        "department",
         "id",
-        "lastActivity",
-        "model",
-        "parentId",
-        "parentSessionId",
-        "promptExcerpt",
-        "rootId",
+        "kind",
+        "priority",
+        "sessionCount",
         "status",
         "title",
-        "totalCost",
-        "totalTurns",
-        "workItemId",
+        "updatedAt",
       ]);
     }
-    const serialized = JSON.stringify(body);
-    expect(serialized).not.toContain("messages");
-    expect(serialized).not.toContain("transportMeta");
-    expect(serialized).not.toContain("engineSessionId");
   });
 });
