@@ -1,12 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { resolveSlackChannelId, uploadSlackAttachments, type SlackFileApi, type UploadFetch } from "../upload.js";
+import { explainSlackError, resolveSlackChannelId, uploadSlackAttachments, type SlackFileApi } from "../upload.js";
 import type { OutboundAttachment } from "../../../shared/types.js";
 
 /**
- * The three-step external upload flow (files.upload is deprecated):
- * files.getUploadURLExternal → POST the bytes → files.completeUploadExternal.
- * The fake stands in for the Slack Web API (network), never for the module
- * under test.
+ * The connector delegates the three-step external upload to the Bolt client's
+ * filesUploadV2, which wraps getUploadURLExternal → POST bytes →
+ * completeUploadExternal and throws on `ok: false`. The fake stands in for the
+ * Slack Web API (network), never for the module under test.
  */
 
 type Call = { method: string; args: unknown };
@@ -15,10 +15,13 @@ function makeApi(overrides: {
   channels?: Array<{ id: string; name: string }>;
   pages?: Array<{ channels: Array<{ id: string; name: string }>; next?: string }>;
   dmChannelId?: string;
+  permalink?: string | null;
+  uploadError?: unknown;
 } = {}) {
   const calls: Call[] = [];
   const pages = overrides.pages ?? [{ channels: overrides.channels ?? [] }];
   let pageIndex = 0;
+  const permalink = overrides.permalink === undefined ? "https://slack.test/files/F1/report.pdf" : overrides.permalink;
   const api: SlackFileApi = {
     conversations: {
       async open(args) {
@@ -34,34 +37,17 @@ function makeApi(overrides: {
         };
       },
     },
-    files: {
-      async getUploadURLExternal(args) {
-        calls.push({ method: "files.getUploadURLExternal", args });
-        return { upload_url: `https://files.slack.test/upload/${args.filename}`, file_id: `F_${args.filename}` };
-      },
-      async completeUploadExternal(args) {
-        calls.push({ method: "files.completeUploadExternal", args });
-        return { files: [{ id: "F_done" }] };
-      },
+    async filesUploadV2(args) {
+      calls.push({ method: "filesUploadV2", args });
+      if (overrides.uploadError) throw overrides.uploadError;
+      return { files: [{ files: permalink ? [{ permalink }] : [] }] };
     },
   };
   return { api, calls };
 }
 
-function makeFetch(result: { ok: boolean; status: number; statusText: string } = { ok: true, status: 200, statusText: "OK" }) {
-  const puts: Array<{ url: string; method: string }> = [];
-  const fetchImpl: UploadFetch = async (url, init) => {
-    puts.push({ url, method: init.method });
-    return result;
-  };
-  return { fetchImpl, puts };
-}
-
-const REPORT: OutboundAttachment = {
-  filename: "report.pdf",
-  bytes: Buffer.from("%PDF-1.7 numbers"),
-  mime: "application/pdf",
-};
+const REPORT_BYTES = Buffer.from("%PDF-1.7 numbers");
+const REPORT: OutboundAttachment = { filename: "report.pdf", bytes: REPORT_BYTES, mime: "application/pdf" };
 
 describe("resolveSlackChannelId", () => {
   it("passes a channel id through untouched", async () => {
@@ -106,28 +92,23 @@ describe("resolveSlackChannelId", () => {
 });
 
 describe("uploadSlackAttachments", () => {
-  it("reserves a slot, POSTs the bytes, then shares every file in one message", async () => {
-    const { api, calls } = makeApi();
-    const { fetchImpl, puts } = makeFetch();
-    const shot: OutboundAttachment = { filename: "shot.png", bytes: Buffer.from("png bytes"), mime: "image/png" };
+  it("hands every file to filesUploadV2 in one call and returns the permalink", async () => {
+    const { api, calls } = makeApi({ permalink: "https://slack.test/files/F9/shot.png" });
+    const shotBytes = Buffer.from("png bytes");
+    const shot: OutboundAttachment = { filename: "shot.png", bytes: shotBytes, mime: "image/png" };
 
-    await uploadSlackAttachments(
-      api,
-      "C0ENGINEERING",
-      [REPORT, shot],
-      { comment: "Report attached", threadTs: "1720000000.0001" },
-      fetchImpl,
-    );
+    const permalink = await uploadSlackAttachments(api, "C0ENGINEERING", [REPORT, shot], {
+      comment: "Report attached",
+      threadTs: "1720000000.0001",
+    });
 
     expect(calls).toEqual([
-      { method: "files.getUploadURLExternal", args: { filename: "report.pdf", length: REPORT.bytes.length } },
-      { method: "files.getUploadURLExternal", args: { filename: "shot.png", length: shot.bytes.length } },
       {
-        method: "files.completeUploadExternal",
+        method: "filesUploadV2",
         args: {
-          files: [
-            { id: "F_report.pdf", title: "report.pdf" },
-            { id: "F_shot.png", title: "shot.png" },
+          file_uploads: [
+            { file: REPORT_BYTES, filename: "report.pdf", title: "report.pdf" },
+            { file: shotBytes, filename: "shot.png", title: "shot.png" },
           ],
           channel_id: "C0ENGINEERING",
           initial_comment: "Report attached",
@@ -135,53 +116,74 @@ describe("uploadSlackAttachments", () => {
         },
       },
     ]);
-    expect(puts).toEqual([
-      { url: "https://files.slack.test/upload/report.pdf", method: "POST" },
-      { url: "https://files.slack.test/upload/shot.png", method: "POST" },
-    ]);
+    expect(permalink).toBe("https://slack.test/files/F9/shot.png");
   });
 
   it("omits initial_comment and thread_ts when the caller gave neither, and honours an explicit title", async () => {
     const { api, calls } = makeApi();
-    const { fetchImpl } = makeFetch();
 
-    await uploadSlackAttachments(api, "C0ENGINEERING", [{ ...REPORT, title: "Q3 numbers" }], {}, fetchImpl);
+    await uploadSlackAttachments(api, "C0ENGINEERING", [{ ...REPORT, title: "Q3 numbers" }], {});
 
-    expect(calls[1]).toEqual({
-      method: "files.completeUploadExternal",
-      args: {
-        files: [{ id: "F_report.pdf", title: "Q3 numbers" }],
-        channel_id: "C0ENGINEERING",
+    expect(calls).toEqual([
+      {
+        method: "filesUploadV2",
+        args: {
+          file_uploads: [{ file: REPORT_BYTES, filename: "report.pdf", title: "Q3 numbers" }],
+          channel_id: "C0ENGINEERING",
+        },
       },
+    ]);
+  });
+
+  it("returns undefined when Slack shares the files but reports no permalink", async () => {
+    const { api } = makeApi({ permalink: null });
+    expect(await uploadSlackAttachments(api, "C0ENGINEERING", [REPORT], {})).toBeUndefined();
+  });
+
+  it("propagates a Slack API failure instead of resolving", async () => {
+    const platformError = Object.assign(new Error("An API error occurred: not_in_channel"), {
+      code: "slack_webapi_platform_error",
+      data: { ok: false, error: "not_in_channel" },
     });
+    const { api } = makeApi({ uploadError: platformError });
+
+    await expect(uploadSlackAttachments(api, "C0ENGINEERING", [REPORT], {})).rejects.toBe(platformError);
   });
 
-  it("throws when the byte upload is rejected — never completes a partial share", async () => {
+  it("refuses an empty file before calling Slack — zero-length uploads are rejected", async () => {
     const { api, calls } = makeApi();
-    const { fetchImpl } = makeFetch({ ok: false, status: 413, statusText: "Payload Too Large" });
-
-    await expect(uploadSlackAttachments(api, "C0ENGINEERING", [REPORT], {}, fetchImpl)).rejects.toThrow(
-      "Upload of report.pdf failed: 413 Payload Too Large",
-    );
-    expect(calls.map((c) => c.method)).toEqual(["files.getUploadURLExternal"]);
-  });
-
-  it("throws when Slack hands back no upload slot", async () => {
-    const { api } = makeApi();
-    api.files.getUploadURLExternal = async () => ({});
-    const { fetchImpl } = makeFetch();
-
-    await expect(uploadSlackAttachments(api, "C0ENGINEERING", [REPORT], {}, fetchImpl)).rejects.toThrow(
-      "Slack did not return an upload slot for report.pdf",
-    );
-  });
-
-  it("refuses an empty file — Slack rejects zero-length uploads", async () => {
-    const { api } = makeApi();
-    const { fetchImpl } = makeFetch();
 
     await expect(
-      uploadSlackAttachments(api, "C0ENGINEERING", [{ filename: "empty.txt", bytes: Buffer.alloc(0) }], {}, fetchImpl),
+      uploadSlackAttachments(api, "C0ENGINEERING", [{ filename: "empty.txt", bytes: Buffer.alloc(0) }], {}),
     ).rejects.toThrow("Refusing to upload an empty file: empty.txt");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("explainSlackError", () => {
+  const platform = (data: Record<string, unknown>) =>
+    Object.assign(new Error("An API error occurred"), { code: "slack_webapi_platform_error", data });
+
+  it("names the missing scope so the failure is actionable", () => {
+    expect(explainSlackError(platform({ ok: false, error: "missing_scope", needed: "files:write" }))).toBe(
+      "missing_scope (needs scope: files:write) — the Slack app is missing a scope",
+    );
+  });
+
+  it("maps the terse codes that actually bite", () => {
+    expect(explainSlackError(platform({ error: "not_in_channel" }))).toBe(
+      "not_in_channel — the bot is not a member of that channel; invite it with /invite",
+    );
+    expect(explainSlackError(platform({ error: "channel_not_found" }))).toBe(
+      "channel_not_found — the channel id/name is wrong, or the bot cannot see that conversation",
+    );
+    expect(explainSlackError(platform({ error: "invalid_auth" }))).toBe(
+      "invalid_auth — the bot token was rejected; check connectors.instances[].botToken",
+    );
+  });
+
+  it("passes an unmapped code through, and falls back to the message for a non-Slack error", () => {
+    expect(explainSlackError(platform({ error: "ratelimited" }))).toBe("ratelimited");
+    expect(explainSlackError(new Error("socket hang up"))).toBe("socket hang up");
   });
 });
