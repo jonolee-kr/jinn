@@ -201,10 +201,20 @@ Suite: `pnpm typecheck` + `pnpm build` + full `vitest run` for packages/jinn gre
 
 ## Deployment & rollback
 
-- Version bump to `0.27.1-operator-provenance.1` (proves deploy via `jinn --version`).
+- Ship on the plain upstream version (`0.28.6` after the rebase onto `origin/main`); do
+  **not** add a marker suffix to prove the deploy. The version must stay a plain `X.Y.Z`:
+  the instance-migration subsystem contractually requires it
+  (`getPendingInstanceMigration` rejects non-plain versions, and a migration chain built
+  from `X.Y.Z` directories can never terminate at a prerelease tag). An earlier
+  `0.27.1-operator-provenance.1` tag here broke `/api/status`
+  (`migration.error=invalid_bundle`), failed `/api/instance-migration` with
+  `MIGRATION_BUNDLE_INVALID`, and spammed the gateway log on every poll. To prove a
+  deploy landed, hash the installed `dist/` artifact before and after, or assert a
+  behavioural marker (e.g. `asOperator` present on `send_to_session` in the live
+  MCP manifest) — never a version string.
 - `pnpm build` → `npm pack` in `packages/jinn` → `npm i -g <tarball>` → **`jinn restart`**
   (never stop/start; restart preserves and resumes sessions).
-- Rollback: `npm i -g jinn-cli@0.27.0` → `jinn restart`.
+- Rollback: `npm i -g jinn-cli@0.27.1` → `jinn restart`.
 - Smoke (post-deploy): (+) operator Slack turn → relay lands operator-verified without
   re-authorization; (−) ordinary employee relay still renders the untrusted 📨 banner;
   (−) `asOperator` from a non-operator turn ⇒ refused.
