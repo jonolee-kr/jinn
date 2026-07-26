@@ -12,6 +12,12 @@ import { buildOperationsLayout } from "./layout"
 import { operationsNodeTypes } from "./nodes"
 import type { OperationsGraphWire } from "./model"
 
+/** Same read as the other motion-aware surfaces (chat/fold-region, todos/column). */
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined"
+    && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+}
+
 /**
  * ENG-1 — the read-only Operations canvas. Same xyflow shell as the org map
  * (fit-view, quiet Controls, no attribution), fed by the dagre forest layout.
@@ -43,6 +49,14 @@ export function OperationsCanvas({
     [onSelect],
   )
 
+  // fitView interpolates the VIEWPORT in JS, which the global reduced-motion CSS
+  // cannot reach — so the preference has to be honoured here. Read once: fitView
+  // only runs at mount (the 15s poll does not re-fit).
+  const fitViewOptions = useMemo(
+    () => ({ padding: 0.2, duration: prefersReducedMotion() ? 0 : 400 }),
+    [],
+  )
+
   return (
     <ReactFlow
       nodes={nodes}
@@ -54,7 +68,7 @@ export function OperationsCanvas({
       connectionLineType={ConnectionLineType.SmoothStep}
       nodesConnectable={false}
       fitView
-      fitViewOptions={{ padding: 0.2, duration: 400 }}
+      fitViewOptions={fitViewOptions}
       minZoom={0.15}
       maxZoom={1.8}
       proOptions={{ hideAttribution: true }}

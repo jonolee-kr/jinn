@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from "react"
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { api } from "@/lib/api"
 import { queryKeys } from "@/lib/query-keys"
@@ -57,6 +57,38 @@ export default function OperationsPage() {
 
   const graph = graphQuery.data
   const selected = graph ? findSession(graph, selectedId) : null
+
+  // Disclosure-panel focus management. The panel mounts AFTER the whole canvas
+  // in DOM order, so without this a keyboard user would have to tab through
+  // every remaining session node to reach "Open in Chat". Focus moves into the
+  // panel on open and returns to the node that opened it on close/Escape.
+  const panelRef = useRef<HTMLElement | null>(null)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+
+  const selectSession = useCallback((id: string | null) => {
+    const active = document.activeElement
+    // Re-selecting from inside the panel must not make the panel its own
+    // return target; keep the originating node.
+    if (id && active instanceof HTMLElement && !panelRef.current?.contains(active)) {
+      returnFocusRef.current = active
+    }
+    setSelectedId(id)
+  }, [])
+
+  const closePanel = useCallback(() => setSelectedId(null), [])
+
+  useEffect(() => {
+    if (selectedId) panelRef.current?.focus()
+  }, [selectedId, selected?.id])
+
+  useEffect(() => {
+    if (selectedId) return
+    const target = returnFocusRef.current
+    returnFocusRef.current = null
+    // The node is still mounted (only the panel unmounted), so this lands the
+    // caret back where the user was instead of dumping it on <body>.
+    if (target?.isConnected) target.focus()
+  }, [selectedId])
 
   // A selected session that disappears from a refreshed payload must not leave
   // a stale panel open.
@@ -139,7 +171,7 @@ export default function OperationsPage() {
               </Centered>
             ) : narrow ? (
               <div className="h-full overflow-y-auto px-[var(--space-4)] py-[var(--space-4)]" data-scrollable>
-                <OperationsList graph={graphQuery.data} selectedId={selectedId} onSelect={setSelectedId} />
+                <OperationsList graph={graphQuery.data} selectedId={selectedId} onSelect={selectSession} />
               </div>
             ) : (
               <Suspense
@@ -151,13 +183,13 @@ export default function OperationsPage() {
                   </Centered>
                 }
               >
-                <OperationsCanvas graph={graphQuery.data} selectedId={selectedId} onSelect={setSelectedId} />
+                <OperationsCanvas graph={graphQuery.data} selectedId={selectedId} onSelect={selectSession} />
               </Suspense>
             )}
           </div>
 
           {selected && (
-            <OperationsDetail session={selected} onClose={() => setSelectedId(null)} />
+            <OperationsDetail session={selected} onClose={closePanel} ref={panelRef} />
           )}
         </div>
       </div>

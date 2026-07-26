@@ -99,13 +99,17 @@ const GRAPH: OperationsGraphWire = {
   omitted: 0,
 }
 
-/** Force the narrow surface so the list (not the xyflow canvas) renders. */
-function stubNarrowViewport(matches: boolean) {
+/**
+ * Query-aware matchMedia stub. The page reads the narrow breakpoint and the
+ * canvas reads prefers-reduced-motion, so a blanket `matches` would silently
+ * answer both with the same value.
+ */
+function stubViewport({ narrow = false, reducedMotion = false } = {}) {
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
     writable: true,
-    value: () => ({
-      matches,
+    value: (query: string) => ({
+      matches: query.includes("prefers-reduced-motion") ? reducedMotion : narrow,
       addEventListener: () => {},
       removeEventListener: () => {},
     }),
@@ -125,7 +129,7 @@ function renderPage() {
 
 beforeEach(() => {
   getOperationsGraph.mockReset()
-  stubNarrowViewport(true)
+  stubViewport({ narrow: true })
 })
 
 describe("/operations", () => {
@@ -216,13 +220,92 @@ describe("/operations", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy()
   })
 
-  it("loads the canvas instead of the list on a wide viewport", async () => {
-    stubNarrowViewport(false)
+  it("renders the real xyflow canvas on a wide viewport, not the list", async () => {
+    stubViewport({ narrow: false })
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    const { container } = renderPage()
+
+    // Assert the lazy canvas actually mounted — absence of the list proves
+    // nothing on its own (a failed import would look identical).
+    await waitFor(() => expect(container.querySelector(".react-flow")).toBeTruthy())
+    for (const id of ["sess-lead", "sess-review", "sess-solo", "ENG-1"]) {
+      expect(container.querySelector(`[data-id="${id}"]`)).toBeTruthy()
+    }
+    expect(screen.queryByRole("region", { name: "Operations dashboard" })).toBeNull()
+  })
+})
+
+/**
+ * The round-2 accessibility blocker: xyflow selection only set React state, and
+ * the panel mounts after the whole canvas in DOM order — so a keyboard user had
+ * to tab past every remaining node (up to the 500-node cap) to reach "Open in
+ * Chat". These exercise the real path rather than asserting node metadata.
+ */
+describe("/operations keyboard path to Open in Chat", () => {
+  async function canvasNode(container: HTMLElement, id: string): Promise<HTMLElement> {
+    await waitFor(() => expect(container.querySelector(`[data-id="${id}"]`)).toBeTruthy())
+    return container.querySelector(`[data-id="${id}"]`) as HTMLElement
+  }
+
+  it("moves focus into the panel when a canvas node is selected by keyboard", async () => {
+    stubViewport({ narrow: false })
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    const { container } = renderPage()
+    const node = await canvasNode(container, "sess-lead")
+
+    expect(node.tabIndex).toBe(0)
+    node.focus()
+    expect(document.activeElement).toBe(node)
+
+    await userEvent.keyboard("{Enter}")
+
+    const panel = await screen.findByRole("complementary", {
+      name: "Session details: Implement the dashboard",
+    })
+    // The fix: focus is INSIDE the panel, so the next Tab reaches its controls
+    // instead of the remaining canvas nodes.
+    await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true))
+
+    const link = screen.getByRole("link", { name: /Open in Chat/ })
+    expect(link.getAttribute("href")).toBe("/?session=sess-lead")
+
+    // Reachable by tabbing forward from the panel — the acceptance-critical step.
+    await userEvent.tab()
+    await userEvent.tab()
+    expect(document.activeElement).toBe(link)
+  })
+
+  it("returns focus to the originating canvas node on Escape", async () => {
+    stubViewport({ narrow: false })
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    const { container } = renderPage()
+    const node = await canvasNode(container, "sess-lead")
+    node.focus()
+    await userEvent.keyboard("{Enter}")
+    await screen.findByRole("complementary", { name: /Session details/ })
+
+    await userEvent.keyboard("{Escape}")
+
+    await waitFor(() => expect(screen.queryByRole("link", { name: /Open in Chat/ })).toBeNull())
+    expect(document.activeElement).toBe(node)
+  })
+
+  it("moves and returns focus the same way on the narrow list surface", async () => {
     getOperationsGraph.mockResolvedValue(GRAPH)
 
     renderPage()
 
-    await waitFor(() => expect(screen.queryByText("Loading operations…")).toBeNull())
-    expect(screen.queryByRole("region", { name: "Operations dashboard" })).toBeNull()
+    const row = await screen.findByRole("button", { name: /Implement the dashboard/ })
+    row.focus()
+    await userEvent.keyboard("{Enter}")
+
+    const panel = await screen.findByRole("complementary", { name: /Session details/ })
+    await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true))
+
+    await userEvent.click(screen.getByRole("button", { name: "Close session details" }))
+    await waitFor(() => expect(document.activeElement).toBe(row))
   })
 })

@@ -33,16 +33,24 @@ function formatCost(cost: number): string {
 export function OperationsDetail({
   session,
   onClose,
+  ref,
 }: {
   session: OperationsSessionWire
   onClose: () => void
+  /** The page focuses this on open and restores focus to the node on close. */
+  ref?: React.Ref<HTMLElement>
 }) {
   const meta = sessionStatusMeta(session.status)
 
   return (
     <aside
+      ref={ref}
+      // tabIndex -1 makes the panel programmatically focusable but keeps it out
+      // of the tab sequence. Focusing a labelled complementary landmark is what
+      // announces "Session details: <name>" when it opens.
+      tabIndex={-1}
       aria-label={`Session details: ${sessionLabel(session)}`}
-      className="flex w-full flex-col gap-[var(--space-4)] overflow-y-auto border-l border-[var(--separator)] bg-[var(--bg-secondary)] p-[var(--space-4)] lg:w-[320px] lg:shrink-0"
+      className="flex w-full flex-col gap-[var(--space-4)] overflow-y-auto border-l border-[var(--separator)] bg-[var(--bg-secondary)] p-[var(--space-4)] focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] lg:w-[320px] lg:shrink-0"
     >
       <header className="flex items-start gap-[var(--space-2)]">
         <EmployeeAvatar name={session.employee ?? "direct"} size={28} />
