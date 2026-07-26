@@ -1,0 +1,296 @@
+import { describe, it, expect, beforeAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import type { ServerResponse } from "node:http";
+import { ensureSessionCapability } from "../../mcp/identity.js";
+import { CALLER_SESSION_CAPABILITY_HEADER, CALLER_SESSION_HEADER, TOOL_CALL_HEADER, TOOL_CALL_HEADER_VALUE } from "../../mcp/identity.js";
+import type { Connector, ConnectorCapabilities, OutboundAttachment, Target } from "../../shared/types.js";
+
+/**
+ * Route-level tests for outbound connector attachments.
+ *
+ * The security spine under test: the connector layer never touches the
+ * filesystem. POST /api/connectors/:name/send does authority → capability →
+ * path expansion → assessFileRead → caps → read bytes, and hands the connector
+ * resolved bytes only.
+ */
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-connector-send-"));
+process.env.JINN_HOME = tmp;
+
+const workspace = path.join(tmp, "workspace");
+fs.mkdirSync(workspace, { recursive: true });
+
+const reportPath = path.join(workspace, "report.pdf");
+const REPORT_BYTES = Buffer.from("%PDF-1.7 quarterly numbers");
+fs.writeFileSync(reportPath, REPORT_BYTES);
+
+const shotPath = path.join(workspace, "shot.png");
+const SHOT_BYTES = Buffer.from("\x89PNG\r\n\x1a\n screenshot", "binary");
+fs.writeFileSync(shotPath, SHOT_BYTES);
+
+const secretPath = path.join(workspace, ".env");
+fs.writeFileSync(secretPath, "SLACK_BOT_TOKEN=xoxb-not-a-real-token");
+
+// Sparse file: over the 50 MB cap by one byte, but costs no real disk. The cap
+// is enforced by fstat before any bytes are read, so this never allocates.
+const hugePath = path.join(workspace, "huge.bin");
+fs.writeFileSync(hugePath, "");
+fs.truncateSync(hugePath, 50 * 1024 * 1024 + 1);
+
+type Api = typeof import("../api.js");
+type Reg = typeof import("../../sessions/registry.js");
+let api: Api;
+let reg: Reg;
+
+function makeRes() {
+  let status = 200;
+  const chunks: Buffer[] = [];
+  const res = {
+    writeHead(s: number) {
+      status = s;
+      return this;
+    },
+    setHeader() {
+      return this;
+    },
+    end(buf?: Buffer | string) {
+      if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
+    },
+  } as unknown as ServerResponse;
+  return {
+    res,
+    get status() {
+      return status;
+    },
+    get body() {
+      const raw = Buffer.concat(chunks).toString("utf-8");
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return raw;
+      }
+    },
+  };
+}
+
+function makeReq(method: string, urlPath: string, body?: unknown, headers: Record<string, string> = {}) {
+  const payload = body !== undefined ? [Buffer.from(JSON.stringify(body))] : [];
+  return Object.assign(Readable.from(payload), {
+    method,
+    url: urlPath,
+    headers: { host: "localhost", "content-type": "application/json", ...headers },
+  }) as unknown as Parameters<Api["handleApiRequest"]>[0];
+}
+
+interface RecordedSend {
+  target: Target;
+  text: string;
+  attachments?: readonly OutboundAttachment[];
+}
+
+/** A connector that records what the gateway handed it — never opens a path. */
+function makeConnector(name: string, attachmentsOut: boolean, onSend?: () => never) {
+  const sent: RecordedSend[] = [];
+  const capabilities: ConnectorCapabilities = {
+    threading: true,
+    messageEdits: true,
+    reactions: true,
+    attachmentsIn: true,
+    attachmentsOut,
+  };
+  const connector: Connector = {
+    name,
+    async start() {},
+    async stop() {},
+    getCapabilities: () => capabilities,
+    getHealth: () => ({ status: "running", capabilities }),
+    reconstructTarget: () => ({ channel: "" }),
+    async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]) {
+      if (onSend) onSend();
+      sent.push({ target, text, attachments });
+      return "1720000000.0001";
+    },
+    async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]) {
+      sent.push({ target, text, attachments });
+      return "1720000000.0002";
+    },
+    async addReaction() {},
+    async removeReaction() {},
+    async editMessage() {},
+    onMessage() {},
+  };
+  return { connector, sent };
+}
+
+const slack = makeConnector("slack", true);
+const telegram = makeConnector("telegram", false);
+const broken = makeConnector("broken", true, () => {
+  throw new Error("files.completeUploadExternal failed: not_in_channel");
+});
+
+const ctx = {
+  getConfig: () => ({ gateway: {}, engines: {} }),
+  connectors: new Map<string, Connector>([
+    ["slack", slack.connector],
+    ["telegram", telegram.connector],
+    ["broken", broken.connector],
+  ]),
+  startTime: Date.now(),
+  gatewayAuthToken: "test-token",
+  emit: () => {},
+} as unknown as import("../api.js").ApiContext;
+
+const operatorHeaders = { authorization: "Bearer test-token" };
+
+function toolHeaders(sessionId: string): Record<string, string> {
+  return {
+    [TOOL_CALL_HEADER]: TOOL_CALL_HEADER_VALUE,
+    [CALLER_SESSION_HEADER]: sessionId,
+    [CALLER_SESSION_CAPABILITY_HEADER]: ensureSessionCapability(sessionId),
+  };
+}
+
+async function send(connector: string, body: unknown, headers: Record<string, string> = {}) {
+  const cap = makeRes();
+  await api.handleApiRequest(makeReq("POST", `/api/connectors/${connector}/send`, body, headers), cap.res, ctx);
+  return cap;
+}
+
+beforeAll(async () => {
+  api = await import("../api.js");
+  reg = await import("../../sessions/registry.js");
+  reg.initDb();
+});
+
+describe("POST /api/connectors/:name/send — outbound attachments", () => {
+  it("hands the connector resolved bytes, never a path", async () => {
+    const before = slack.sent.length;
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "Report attached", files: [reportPath, shotPath] },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(200);
+    expect(posted.body).toEqual({ status: "sent", files: 2 });
+
+    const call = slack.sent[before];
+    expect(call.target).toEqual({ channel: "C123", thread: undefined });
+    expect(call.text).toBe("Report attached");
+    expect(call.attachments).toEqual([
+      { filename: "report.pdf", bytes: REPORT_BYTES, mime: "application/pdf" },
+      { filename: "shot.png", bytes: SHOT_BYTES, mime: "image/png" },
+    ]);
+  });
+
+  it("permits a capability-bound session — the caller this feature exists for", async () => {
+    const session = reg.createSession({ engine: "codex", source: "web", sourceRef: "attach-sender" });
+    const before = slack.sent.length;
+
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "From an agent", files: [reportPath] },
+      toolHeaders(session.id),
+    );
+
+    expect(posted.status).toBe(200);
+    expect(posted.body).toEqual({ status: "sent", files: 1 });
+    expect(slack.sent[before].attachments).toEqual([
+      { filename: "report.pdf", bytes: REPORT_BYTES, mime: "application/pdf" },
+    ]);
+  });
+
+  it("refuses an unidentified tool caller and an unauthenticated caller", async () => {
+    const before = slack.sent.length;
+
+    const unidentified = await send(
+      "slack",
+      { channel: "C123", text: "no identity", files: [reportPath] },
+      { [TOOL_CALL_HEADER]: TOOL_CALL_HEADER_VALUE },
+    );
+    expect(unidentified.status).toBe(403);
+
+    const unauthenticated = await send("slack", { channel: "C123", text: "no token", files: [reportPath] });
+    expect(unauthenticated.status).toBe(403);
+
+    expect(slack.sent.length).toBe(before);
+  });
+
+  it("refuses a secret path for every caller, operator included", async () => {
+    const before = slack.sent.length;
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "exfil attempt", files: [secretPath] },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(403);
+    expect(posted.body).toEqual({ error: "Refusing to read environment secret files" });
+    expect(slack.sent.length).toBe(before);
+  });
+
+  it("refuses an over-cap file, a missing file, and an over-count list", async () => {
+    const before = slack.sent.length;
+
+    const tooBig = await send("slack", { channel: "C123", text: "big", files: [hugePath] }, operatorHeaders);
+    expect(tooBig.status).toBe(413);
+    expect(tooBig.body).toEqual({ error: "attachment exceeds the 50 MB per-file limit" });
+
+    const missing = path.join(workspace, "nope.txt");
+    const notFound = await send("slack", { channel: "C123", text: "gone", files: [missing] }, operatorHeaders);
+    expect(notFound.status).toBe(404);
+    expect(notFound.body).toEqual({ error: `file not found: ${missing}` });
+
+    const tooMany = await send(
+      "slack",
+      { channel: "C123", text: "many", files: Array.from({ length: 21 }, () => reportPath) },
+      operatorHeaders,
+    );
+    expect(tooMany.status).toBe(400);
+    expect(tooMany.body).toEqual({ error: "files must contain at most 20 local file paths" });
+
+    expect(slack.sent.length).toBe(before);
+  });
+
+  it("refuses a connector that cannot carry files instead of dropping them", async () => {
+    const before = telegram.sent.length;
+    const posted = await send(
+      "telegram",
+      { channel: "12345", text: "here you go", files: [reportPath] },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(400);
+    expect(posted.body).toEqual({ error: "connector telegram does not support outbound attachments" });
+    expect(telegram.sent.length).toBe(before);
+  });
+
+  it("surfaces a transport failure instead of reporting a send that did not happen", async () => {
+    const posted = await send(
+      "broken",
+      { channel: "C123", text: "will fail", files: [reportPath] },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(502);
+    expect(posted.body).toEqual({
+      error: "connector send failed: files.completeUploadExternal failed: not_in_channel",
+    });
+  });
+
+  it("leaves text-only sends unchanged — no authority header required, no attachments passed", async () => {
+    const before = slack.sent.length;
+    const posted = await send("slack", { channel: "C123", text: "just text", thread: "1720000000.0003" });
+
+    expect(posted.status).toBe(200);
+    expect(posted.body).toEqual({ status: "sent" });
+    expect(slack.sent[before]).toEqual({
+      target: { channel: "C123", thread: "1720000000.0003" },
+      text: "just text",
+      attachments: undefined,
+    });
+  });
+});
