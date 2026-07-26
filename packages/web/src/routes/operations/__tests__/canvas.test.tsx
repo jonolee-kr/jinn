@@ -112,3 +112,51 @@ describe("OperationsCanvas viewport motion", () => {
     }
   })
 })
+
+/**
+ * The never-close-on-empty invariant. It belongs with the root-node work: Todo
+ * roots are selectable now, so there are more ways to land on an empty
+ * selection than when only sessions were.
+ *
+ * This asserts WIRING — that an empty selection cannot reach `onSelect`. It
+ * says nothing about browser pointer behaviour; see the file header for why no
+ * jsdom test may.
+ */
+describe("OperationsCanvas selection is open-only", () => {
+  function renderCanvas() {
+    const selected: string[] = []
+    stubReducedMotion(false)
+    render(<OperationsCanvas graph={GRAPH} selectedId={null} onSelect={(id) => selected.push(id)} />)
+    const props = captured.at(-1)!
+    return {
+      selected,
+      onSelectionChange: props.onSelectionChange as (p: { nodes: { id: string }[] }) => void,
+    }
+  }
+
+  it("opens the selected node", () => {
+    const { onSelectionChange, selected } = renderCanvas()
+
+    onSelectionChange({ nodes: [{ id: "sess-lead" }] })
+
+    expect(selected).toEqual(["sess-lead"])
+  })
+
+  it("NEVER closes the panel when selection goes empty", () => {
+    const { onSelectionChange, selected } = renderCanvas()
+
+    onSelectionChange({ nodes: [{ id: "sess-lead" }] })
+    onSelectionChange({ nodes: [] })
+    onSelectionChange({ nodes: [] })
+
+    expect(selected).toEqual(["sess-lead"])
+  })
+
+  it("ignores the empty selection xyflow fires on mount", () => {
+    const { onSelectionChange, selected } = renderCanvas()
+
+    onSelectionChange({ nodes: [] })
+
+    expect(selected).toEqual([])
+  })
+})

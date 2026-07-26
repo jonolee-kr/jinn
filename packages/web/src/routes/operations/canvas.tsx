@@ -30,7 +30,8 @@ export function OperationsCanvas({
 }: {
   graph: OperationsGraphWire
   selectedId: string | null
-  onSelect: (id: string | null) => void
+  /** Open-only by type: the canvas can never close the panel. */
+  onSelect: (id: string) => void
 }) {
   const layout = useMemo(() => buildOperationsLayout(graph, selectedId), [graph, selectedId])
   const [nodes, setNodes, onNodesChange] = useNodesState(layout.nodes)
@@ -41,11 +42,21 @@ export function OperationsCanvas({
     setEdges(layout.edges)
   }, [layout, setNodes, setEdges])
 
-  // Selection (not click) is the signal: xyflow drives it from BOTH pointer and
-  // keyboard (Enter/Space on a focused node), so the detail panel opens either
-  // way. Roots are non-selectable, so `nodes` only ever holds session nodes.
+  // Selection is the signal: xyflow drives it from BOTH pointer and keyboard
+  // (Enter/Space on a focused node), so the panel opens either way. Verified in
+  // a real browser on both node kinds.
+  //
+  // OPEN-ONLY. An empty selection must never close the panel. Empty fires
+  // routinely — including once on mount — and now that Todo roots are
+  // selectable too, there are more ways to land on it. Closing the panel
+  // because selection happened to clear would close it for reasons unrelated to
+  // anything the operator did. Closing is the Close button, Escape, or the
+  // selected node leaving a refreshed payload; nothing else.
   const handleSelectionChange = useCallback(
-    ({ nodes: selected }: { nodes: Node[] }) => onSelect(selected[0]?.id ?? null),
+    ({ nodes: selected }: { nodes: Node[] }) => {
+      const id = selected[0]?.id
+      if (id) onSelect(id)
+    },
     [onSelect],
   )
 
