@@ -339,29 +339,6 @@ describe("requireConnectorFileAuthority", () => {
     expect(slack.sent.length).toBe(before);
   });
 
-  it("accepts a request landing exactly on the total, and refuses it one byte over", async () => {
-    const before = slack.sent.length;
-
-    const exact = await send(
-      "slack",
-      { channel: "C123", text: "exactly the budget", files: [thirtyPath, twentyPath] },
-      operatorHeaders,
-    );
-    expect(exact.status).toBe(200);
-    expect(exact.body).toEqual({ status: "sent", files: 2 });
-    expect(slack.sent[before].attachments?.map((a) => a.bytes.length)).toEqual([30 * MB, 20 * MB]);
-
-    const over = await send(
-      "slack",
-      { channel: "C123", text: "one byte over", files: [thirtyPath, twentyPlusOnePath] },
-      operatorHeaders,
-    );
-    expect(over.status).toBe(413);
-    expect(over.body).toEqual({ error: "attachments exceed the 50 MB total limit for one request" });
-    expect(slack.sent.length).toBe(before + 1);
-  });
-
-  /** Bail at the boundary: entries past the exhausted budget are never opened. */
   it("stops at the file that breaks the budget instead of resolving the rest of the list", async () => {
     const missing = path.join(workspace, "never-opened.txt");
     const posted = await send(
@@ -370,17 +347,9 @@ describe("requireConnectorFileAuthority", () => {
       operatorHeaders,
     );
 
+    // The 404 the trailing path would raise never happens — the loop bailed.
     expect(posted.status).toBe(413);
     expect(posted.body).toEqual({ error: "attachments exceed the 50 MB total limit for one request" });
-  });
-
-  it("still accepts one file at exactly the per-file cap", async () => {
-    const before = slack.sent.length;
-    const posted = await send("slack", { channel: "C123", text: "at cap", files: [atCapPath] }, operatorHeaders);
-
-    expect(posted.status).toBe(200);
-    expect(posted.body).toEqual({ status: "sent", files: 1 });
-    expect(slack.sent[before].attachments?.[0].bytes.length).toBe(50 * MB);
   });
 
   it("refuses a connector that cannot carry files instead of dropping them", async () => {
@@ -438,5 +407,41 @@ describe("requireConnectorFileAuthority", () => {
     expect(posted.status).toBe(200);
     expect(slack.sent[before].method).toBe("replyMessage");
     expect(slack.sent[before].target).toEqual({ channel: "C123", thread: "1720000000.0004" });
+  });
+});
+
+/**
+ * The budget's BOUNDARY is asserted against the resolver rather than the route:
+ * a success here drops its buffers as soon as the assertion is done, where the
+ * route's recording connector would retain 50 MB per accepted request for the
+ * lifetime of the file. The route test above already proves the refusal
+ * reaches the response.
+ */
+describe("resolveOutboundAttachments — the per-request byte budget", () => {
+  it("accepts a list landing exactly on the total, and refuses it one byte over", () => {
+    const exact = files.resolveOutboundAttachments([thirtyPath, twentyPath]);
+    expect(exact.ok).toBe(true);
+    expect(exact.ok && exact.attachments.map((a) => a.bytes.length)).toEqual([30 * MB, 20 * MB]);
+
+    const over = files.resolveOutboundAttachments([thirtyPath, twentyPlusOnePath]);
+    expect(over).toEqual({
+      ok: false,
+      status: 413,
+      error: "attachments exceed the 50 MB total limit for one request",
+    });
+  });
+
+  it("still accepts one file at exactly the per-file cap", () => {
+    const resolved = files.resolveOutboundAttachments([atCapPath]);
+    expect(resolved.ok).toBe(true);
+    expect(resolved.ok && resolved.attachments[0].bytes.length).toBe(50 * MB);
+  });
+
+  it("reports the per-file limit — not the total — for a single oversized file", () => {
+    expect(files.resolveOutboundAttachments([hugePath])).toEqual({
+      ok: false,
+      status: 413,
+      error: "attachment exceeds the 50 MB per-file limit",
+    });
   });
 });
