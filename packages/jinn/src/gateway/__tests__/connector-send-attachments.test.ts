@@ -40,6 +40,22 @@ const hugePath = path.join(workspace, "huge.bin");
 fs.writeFileSync(hugePath, "");
 fs.truncateSync(hugePath, 50 * 1024 * 1024 + 1);
 
+/** Sparse too. Each is legal on its own; the three together exceed the request total. */
+const sparse = (name: string, bytes: number) => {
+  const target = path.join(workspace, name);
+  fs.writeFileSync(target, "");
+  fs.truncateSync(target, bytes);
+  return target;
+};
+const MB = 1024 * 1024;
+const chunkPaths = [sparse("chunk-a.bin", 20 * MB), sparse("chunk-b.bin", 20 * MB), sparse("chunk-c.bin", 20 * MB)];
+// 30 + 20 lands exactly on the request total; 30 + 20 + 1 byte is one over it.
+const thirtyPath = sparse("thirty.bin", 30 * MB);
+const twentyPath = sparse("twenty.bin", 20 * MB);
+const twentyPlusOnePath = sparse("twenty-plus-one.bin", 20 * MB + 1);
+// Exactly at the per-file cap — the request total must not shrink what one file may be.
+const atCapPath = sparse("at-cap.bin", 50 * MB);
+
 type Api = typeof import("../api.js");
 type Reg = typeof import("../../sessions/registry.js");
 type Files = typeof import("../files.js");
@@ -301,6 +317,70 @@ describe("requireConnectorFileAuthority", () => {
     expect(tooMany.body).toEqual({ error: "files must contain at most 20 local file paths" });
 
     expect(slack.sent.length).toBe(before);
+  });
+
+  /**
+   * The per-file cap alone multiplies by the file cap: 20 × 50 MB of buffers
+   * held at once, and concurrent requests multiply again. The total cap is a
+   * SEPARATE limit, so it is asserted with files that are each individually
+   * legal — and its message must name the total, because "per-file limit" is
+   * unactionable for a caller whose every file is under the per-file cap.
+   */
+  it("refuses a request whose files sum past the total, naming the total not the per-file cap", async () => {
+    const before = slack.sent.length;
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "three legal files, illegal sum", files: chunkPaths },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(413);
+    expect(posted.body).toEqual({ error: "attachments exceed the 50 MB total limit for one request" });
+    expect(slack.sent.length).toBe(before);
+  });
+
+  it("accepts a request landing exactly on the total, and refuses it one byte over", async () => {
+    const before = slack.sent.length;
+
+    const exact = await send(
+      "slack",
+      { channel: "C123", text: "exactly the budget", files: [thirtyPath, twentyPath] },
+      operatorHeaders,
+    );
+    expect(exact.status).toBe(200);
+    expect(exact.body).toEqual({ status: "sent", files: 2 });
+    expect(slack.sent[before].attachments?.map((a) => a.bytes.length)).toEqual([30 * MB, 20 * MB]);
+
+    const over = await send(
+      "slack",
+      { channel: "C123", text: "one byte over", files: [thirtyPath, twentyPlusOnePath] },
+      operatorHeaders,
+    );
+    expect(over.status).toBe(413);
+    expect(over.body).toEqual({ error: "attachments exceed the 50 MB total limit for one request" });
+    expect(slack.sent.length).toBe(before + 1);
+  });
+
+  /** Bail at the boundary: entries past the exhausted budget are never opened. */
+  it("stops at the file that breaks the budget instead of resolving the rest of the list", async () => {
+    const missing = path.join(workspace, "never-opened.txt");
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "budget then a bad path", files: [...chunkPaths, missing] },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(413);
+    expect(posted.body).toEqual({ error: "attachments exceed the 50 MB total limit for one request" });
+  });
+
+  it("still accepts one file at exactly the per-file cap", async () => {
+    const before = slack.sent.length;
+    const posted = await send("slack", { channel: "C123", text: "at cap", files: [atCapPath] }, operatorHeaders);
+
+    expect(posted.status).toBe(200);
+    expect(posted.body).toEqual({ status: "sent", files: 1 });
+    expect(slack.sent[before].attachments?.[0].bytes.length).toBe(50 * MB);
   });
 
   it("refuses a connector that cannot carry files instead of dropping them", async () => {
