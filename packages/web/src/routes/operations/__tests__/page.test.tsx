@@ -30,6 +30,8 @@ const GRAPH: OperationsGraphWire = {
       department: "engineering",
       priority: 1,
       updatedAt: "2026-07-26T08:30:00.000Z",
+      approvalState: null,
+      approvalRequest: null,
       sessionCount: 2,
     },
     {
@@ -41,6 +43,8 @@ const GRAPH: OperationsGraphWire = {
       department: null,
       priority: null,
       updatedAt: null,
+      approvalState: null,
+      approvalRequest: null,
       sessionCount: 1,
     },
   ],
@@ -145,10 +149,14 @@ describe("/operations", () => {
     renderPage()
 
     const todoGroup = await screen.findByRole("region", { name: "Operations dashboard" })
-    expect(within(todoGroup).getAllByRole("button")).toHaveLength(2)
+    // The Todo root header is itself a button now (it carries the lifecycle
+    // actions), so the group is: root + its two sessions.
+    expect(within(todoGroup).getAllByRole("button")).toHaveLength(3)
+    expect(within(todoGroup).getByRole("button", { name: /Operations dashboard/ })).toBeTruthy()
     expect(within(todoGroup).getByRole("button", { name: /Implement the dashboard/ })).toBeTruthy()
     expect(within(todoGroup).getByRole("button", { name: /Review the diff/ })).toBeTruthy()
 
+    // The synthetic root has no Todo behind it, so its header stays inert.
     const liveGroup = screen.getByRole("region", { name: "Unassigned live" })
     expect(within(liveGroup).getAllByRole("button")).toHaveLength(1)
     expect(within(liveGroup).getByRole("button", { name: /Write the release note/ })).toBeTruthy()
@@ -381,5 +389,84 @@ describe("/operations short label vs. full session id", () => {
 
     const node = container.querySelector(`[data-id="${FULL_ID}"]`) as HTMLElement
     expect(node.getAttribute("aria-label")).toBe(`${SHORT_LABEL} — Running`)
+  })
+})
+
+/**
+ * Root/Todo nodes carry the Todo lifecycle actions, so they must be reachable.
+ * They were inert by design, and that design instruction is what made clicking
+ * the visually dominant Todo card do nothing.
+ *
+ * ⚠️ Canvas POINTER behaviour is NOT asserted here and must not be added —
+ * jsdom cannot run it (d3-zoom throws on mousedown, so the pane's pointer layer
+ * never executes). The list path below is real; canvas pointer is live-QA only.
+ */
+describe("/operations Todo root nodes", () => {
+  it("opens the Todo panel from the narrow list, not the session panel", async () => {
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    await userEvent.click(await screen.findByRole("button", { name: /Operations dashboard/ }))
+
+    const panel = screen.getByRole("complementary", { name: /Todo details/ })
+    expect(panel.textContent).toContain("Operations dashboard")
+    expect(screen.getByTestId("operations-open-in-todos").getAttribute("href")).toBe("/todos/ENG-1")
+    expect(screen.queryByRole("link", { name: /Open in Chat/ })).toBeNull()
+  })
+
+  it("is keyboard reachable and opens on Enter", async () => {
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    const rootButton = await screen.findByRole("button", { name: /Operations dashboard/ })
+    rootButton.focus()
+    expect(document.activeElement).toBe(rootButton)
+
+    await userEvent.keyboard("{Enter}")
+
+    const panel = await screen.findByRole("complementary", { name: /Todo details/ })
+    await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true))
+  })
+
+  it("returns focus to the root on close", async () => {
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    const rootButton = await screen.findByRole("button", { name: /Operations dashboard/ })
+    rootButton.focus()
+    await userEvent.keyboard("{Enter}")
+    await screen.findByRole("complementary", { name: /Todo details/ })
+
+    await userEvent.click(screen.getByRole("button", { name: "Close Todo details" }))
+
+    await waitFor(() => expect(document.activeElement).toBe(rootButton))
+  })
+
+  it("leaves the synthetic Unassigned live root inert", async () => {
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    const liveGroup = await screen.findByRole("region", { name: "Unassigned live" })
+    // Only its session row is a button; the header itself is not actionable.
+    expect(within(liveGroup).getAllByRole("button")).toHaveLength(1)
+    expect(within(liveGroup).queryByRole("button", { name: /Unassigned live/ })).toBeNull()
+  })
+
+  it("switches from a session panel to a Todo panel", async () => {
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    await userEvent.click(await screen.findByRole("button", { name: /Implement the dashboard/ }))
+    expect(screen.getByRole("complementary", { name: /Session details/ })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole("button", { name: /Operations dashboard/ }))
+
+    expect(screen.getByRole("complementary", { name: /Todo details/ })).toBeTruthy()
+    expect(screen.queryByRole("complementary", { name: /Session details/ })).toBeNull()
   })
 })

@@ -3,6 +3,7 @@ import { EmployeeAvatar } from "@/components/ui/employee-avatar"
 import { StatusChip } from "./nodes"
 import {
   buildRootTrees,
+  isActionableRoot,
   rootStatusMeta,
   sessionLabel,
   sessionStatusMeta,
@@ -88,12 +89,37 @@ export function OperationsList({
         const Icon = root.kind === "unassigned" ? Radio : ListChecks
         return (
           <section key={root.id} aria-label={root.title}>
-            <header className="mb-[var(--space-2)] flex items-center gap-[6px] px-[var(--space-2)]">
-              <Icon size={13} className="shrink-0 text-[var(--text-tertiary)]" aria-hidden />
-              <h2 className="truncate text-[length:var(--text-subheadline)] font-[var(--weight-semibold)] text-[var(--text-primary)]">
-                {root.title}
-              </h2>
-              <span className="ml-auto"><StatusChip meta={meta} /></span>
+            <header className="mb-[var(--space-2)] px-[var(--space-2)]">
+              {isActionableRoot(root) ? (
+                // Same affordance as a session row: the Todo card is the thing
+                // the operator reaches for, so it must be clickable and tabbable.
+                <button
+                  type="button"
+                  onClick={() => onSelect(root.id)}
+                  aria-pressed={root.id === selectedId}
+                  className="flex w-full items-center gap-[6px] rounded-[var(--radius-md)] px-[var(--space-2)] py-[var(--space-1)] text-left transition-colors hover:bg-[var(--fill-quaternary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  style={{ background: root.id === selectedId ? "var(--fill-tertiary)" : undefined }}
+                >
+                  <Icon size={13} className="shrink-0 text-[var(--text-tertiary)]" aria-hidden />
+                  <h2 className="truncate text-[length:var(--text-subheadline)] font-[var(--weight-semibold)] text-[var(--text-primary)]">
+                    {root.title}
+                  </h2>
+                  {root.approvalState === "pending" && (
+                    <span className="shrink-0 text-[length:var(--text-caption2)] font-[var(--weight-semibold)] text-[var(--system-orange)]">
+                      Approval
+                    </span>
+                  )}
+                  <span className="ml-auto"><StatusChip meta={meta} /></span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-[6px] px-[var(--space-2)]">
+                  <Icon size={13} className="shrink-0 text-[var(--text-tertiary)]" aria-hidden />
+                  <h2 className="truncate text-[length:var(--text-subheadline)] font-[var(--weight-semibold)] text-[var(--text-primary)]">
+                    {root.title}
+                  </h2>
+                  <span className="ml-auto"><StatusChip meta={meta} /></span>
+                </div>
+              )}
             </header>
             {children.length === 0 ? (
               <p className="px-[var(--space-2)] text-[length:var(--text-caption1)] text-[var(--text-quaternary)]">

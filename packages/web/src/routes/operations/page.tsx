@@ -6,7 +6,8 @@ import { PageLayout } from "@/components/page-layout"
 import { useBreadcrumbs } from "@/context/breadcrumb-context"
 import { OperationsDetail } from "./detail"
 import { OperationsList } from "./list"
-import { countLiveSessions, findSession } from "./model"
+import { OperationsTodoDetail } from "./todo-detail"
+import { countLiveSessions, findRoot, findSession, isActionableRoot } from "./model"
 
 /**
  * ENG-1 — Operations: every active Todo and the agents actually executing it,
@@ -56,7 +57,11 @@ export default function OperationsPage() {
   })
 
   const graph = graphQuery.data
+  // The panel is polymorphic: a selection is either a session or a Todo root.
   const selected = graph ? findSession(graph, selectedId) : null
+  const selectedRootRaw = graph ? findRoot(graph, selectedId) : null
+  const selectedRoot = selectedRootRaw && isActionableRoot(selectedRootRaw) ? selectedRootRaw : null
+  const panelOpen = Boolean(selected || selectedRoot)
 
   // Disclosure-panel focus management. The panel mounts AFTER the whole canvas
   // in DOM order, so without this a keyboard user would have to tab through
@@ -79,7 +84,7 @@ export default function OperationsPage() {
 
   useEffect(() => {
     if (selectedId) panelRef.current?.focus()
-  }, [selectedId, selected?.id])
+  }, [selectedId, selected?.id, selectedRoot?.id])
 
   useEffect(() => {
     if (selectedId) return
@@ -93,7 +98,9 @@ export default function OperationsPage() {
   // A selected session that disappears from a refreshed payload must not leave
   // a stale panel open.
   useEffect(() => {
-    if (selectedId && graph && !findSession(graph, selectedId)) setSelectedId(null)
+    if (!selectedId || !graph) return
+    const stillThere = findSession(graph, selectedId) || findRoot(graph, selectedId)
+    if (!stillThere) setSelectedId(null)
   }, [graph, selectedId])
 
   useEffect(() => {
@@ -135,7 +142,7 @@ export default function OperationsPage() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Phone: the detail takes the screen over rather than squeezing the
               list into a column too narrow to read. Desktop keeps both. */}
-          <div className={`relative min-w-0 flex-1 ${narrow && selected ? "hidden" : ""}`}>
+          <div className={`relative min-w-0 flex-1 ${narrow && panelOpen ? "hidden" : ""}`}>
             {graphQuery.isPending ? (
               <Centered>
                 <p className="text-[length:var(--text-subheadline)] text-[var(--text-tertiary)]">
@@ -188,9 +195,11 @@ export default function OperationsPage() {
             )}
           </div>
 
-          {selected && (
+          {selected ? (
             <OperationsDetail session={selected} onClose={closePanel} ref={panelRef} />
-          )}
+          ) : selectedRoot ? (
+            <OperationsTodoDetail root={selectedRoot} onClose={closePanel} ref={panelRef} />
+          ) : null}
         </div>
       </div>
     </PageLayout>

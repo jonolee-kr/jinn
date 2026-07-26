@@ -18,6 +18,8 @@ export interface OperationsRootWire {
   department: string | null
   priority: number | null
   updatedAt: string | null
+  approvalState: "pending" | "approved" | "rejected" | null
+  approvalRequest: string | null
   sessionCount: number
 }
 
@@ -184,4 +186,17 @@ export function findSession(
 export function findRoot(graph: OperationsGraphWire, id: string | null): OperationsRootWire | null {
   if (!id) return null
   return graph.roots.find((root) => root.id === id) ?? null
+}
+
+/** Only real Todo roots are interactive. The synthetic "Unassigned live" root
+ *  has no Todo behind it, so there is nothing to open or act on. */
+export function isActionableRoot(root: OperationsRootWire): boolean {
+  return root.kind === "todo"
+}
+
+/** Accessible name for a Todo root node. */
+export function rootAriaLabel(root: OperationsRootWire): string {
+  const state = rootStatusMeta(root).label
+  const approval = root.approvalState === "pending" ? ", approval pending" : ""
+  return `${root.title} — ${state}${approval}`
 }

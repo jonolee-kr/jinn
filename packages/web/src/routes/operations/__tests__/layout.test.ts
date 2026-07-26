@@ -12,6 +12,8 @@ function root(id: string, overrides: Partial<OperationsRootWire> = {}): Operatio
     department: "engineering",
     priority: 2,
     updatedAt: "2026-07-26T08:30:00.000Z",
+    approvalState: null,
+    approvalRequest: null,
     sessionCount: 0,
     ...overrides,
   }
@@ -101,20 +103,29 @@ describe("buildOperationsLayout", () => {
     expect(at("TODO-1").x).not.toBe(at("TODO-2").x)
   })
 
-  it("marks only the selected session and never a root", () => {
-    const { nodes } = buildOperationsLayout(
-      graph([root("TODO-1")], [session("s1"), session("s2", { parentId: "s1" })]),
-      "s2",
-    )
+  // Also rewritten: this asserted a root could never be selected, which is no
+  // longer the contract. Exactly one node is selected, and it may be either kind.
+  it("marks exactly the selected node, session or root", () => {
+    const g = graph([root("TODO-1")], [session("s1"), session("s2", { parentId: "s1" })])
 
-    expect(nodes.map((node) => [node.id, node.selected])).toEqual([
-      ["TODO-1", undefined],
+    expect(buildOperationsLayout(g, "s2").nodes.map((n) => [n.id, n.selected])).toEqual([
+      ["TODO-1", false],
       ["s1", false],
       ["s2", true],
     ])
+    expect(buildOperationsLayout(g, "TODO-1").nodes.map((n) => [n.id, n.selected])).toEqual([
+      ["TODO-1", true],
+      ["s1", false],
+      ["s2", false],
+    ])
   })
 
-  it("makes sessions focusable and named, and roots inert", () => {
+  // REWRITTEN CONTRACT. This previously asserted `selectable: false,
+  // focusable: false` on roots — it was green because it encoded the defect:
+  // the Todo cards are the visually dominant thing on the canvas, and making
+  // them inert is exactly why clicking them did nothing. Roots now carry the
+  // Todo lifecycle actions, so they must be reachable.
+  it("makes Todo roots interactive and named, like session nodes", () => {
     const { nodes } = buildOperationsLayout(
       graph(
         [root("TODO-1", { title: "Ship Operations" })],
@@ -124,9 +135,10 @@ describe("buildOperationsLayout", () => {
     )
 
     expect(nodes[0]).toMatchObject({
-      selectable: false,
-      focusable: false,
+      selectable: true,
+      focusable: true,
       draggable: false,
+      ariaRole: "button",
       ariaLabel: "Ship Operations — Executing",
     })
     expect(nodes[1]).toMatchObject({
@@ -135,6 +147,32 @@ describe("buildOperationsLayout", () => {
       ariaRole: "button",
       ariaLabel: "Implement — forge, Running",
     })
+  })
+
+  it("announces a pending approval in the root's accessible name", () => {
+    const { nodes } = buildOperationsLayout(
+      graph([root("TODO-1", { title: "Ship it", approvalState: "pending" })], []),
+      null,
+    )
+
+    expect(nodes[0].ariaLabel).toBe("Ship it — Executing, approval pending")
+  })
+
+  // The synthetic bucket has no Todo behind it, so there is nothing to open.
+  it("leaves the Unassigned live root inert", () => {
+    const { nodes } = buildOperationsLayout(
+      graph([root("operations:unassigned-live", { kind: "unassigned", status: null, title: "Unassigned live" })], []),
+      null,
+    )
+
+    expect(nodes[0]).toMatchObject({ selectable: false, focusable: false })
+    expect(nodes[0].ariaRole).toBeUndefined()
+  })
+
+  it("marks a selected Todo root as selected", () => {
+    const { nodes } = buildOperationsLayout(graph([root("TODO-1")], []), "TODO-1")
+
+    expect(nodes[0].selected).toBe(true)
   })
 
   it("sizes nodes with the exported geometry the components render at", () => {

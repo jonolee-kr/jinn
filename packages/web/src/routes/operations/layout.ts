@@ -1,6 +1,6 @@
 import dagre from "@dagrejs/dagre"
 import type { Edge, Node } from "@xyflow/react"
-import { rootStatusMeta, sessionAriaLabel, type OperationsGraphWire } from "./model"
+import { isActionableRoot, rootAriaLabel, sessionAriaLabel, type OperationsGraphWire } from "./model"
 
 /**
  * ENG-1 — top-down dagre layout for the Operations canvas.
@@ -50,17 +50,23 @@ export function buildOperationsLayout(
   const positions = dagreLayout(sized, edgePairs)
 
   const nodes: Node[] = [
-    // Roots are informational headers — not selectable, not in the tab order.
-    ...graph.roots.map((root) => ({
-      id: root.id,
-      type: "operationsRoot",
-      data: { root } as unknown as Record<string, unknown>,
-      position: positions.get(root.id) ?? { x: 0, y: 0 },
-      draggable: false,
-      selectable: false,
-      focusable: false,
-      ariaLabel: `${root.title} — ${rootStatusMeta(root).label}`,
-    })),
+    // Todo roots are interactive: they carry the Todo lifecycle actions. The
+    // synthetic "Unassigned live" root has no Todo behind it and stays inert.
+    ...graph.roots.map((root) => {
+      const actionable = isActionableRoot(root)
+      return {
+        id: root.id,
+        type: "operationsRoot",
+        data: { root } as unknown as Record<string, unknown>,
+        position: positions.get(root.id) ?? { x: 0, y: 0 },
+        draggable: false,
+        selected: actionable && root.id === selectedId,
+        selectable: actionable,
+        focusable: actionable,
+        ...(actionable ? { ariaRole: "button" } : {}),
+        ariaLabel: rootAriaLabel(root),
+      }
+    }),
     // Sessions are the interactive layer: tabbable, named, and Enter/Space
     // selects them (xyflow's own keyboard selection drives onSelectionChange).
     ...graph.sessions.map((session) => ({

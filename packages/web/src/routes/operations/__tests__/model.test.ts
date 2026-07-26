@@ -24,6 +24,8 @@ function root(id: string, overrides: Partial<OperationsRootWire> = {}): Operatio
     department: "engineering",
     priority: 2,
     updatedAt: "2026-07-26T08:30:00.000Z",
+    approvalState: null,
+    approvalRequest: null,
     sessionCount: 0,
     ...overrides,
   }

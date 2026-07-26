@@ -259,7 +259,16 @@ describe("GET /api/operations/graph", () => {
     const { body } = await request("/api/operations/graph");
 
     for (const root of body.roots) {
+      // Deliberately widened for the Todo lifecycle actions on root nodes:
+      //   approvalState   — gates the approval verbs; without it the panel
+      //                     cannot know whether to offer a decision at all.
+      //   approvalRequest — WHAT is being approved. Offering approve/reject
+      //                     without the question would be approving blind.
+      // Nothing else was added; `legalTargets` needs only `status`, and both
+      // mutations need only the id, so no version or child counts ship here.
       expect(Object.keys(root).sort()).toEqual([
+        "approvalRequest",
+        "approvalState",
         "assignee",
         "department",
         "id",

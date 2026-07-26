@@ -120,6 +120,26 @@ describe("active-status filtering", () => {
     ]);
   });
 
+  it("carries the approval state and request the panel needs to offer verbs", () => {
+    const item = todo("TODO-1", "in_review", {
+      approvalState: "pending",
+      approvalRequest: "Ship ENG-1 to production?",
+    });
+    const graph = buildOperationsGraph(sources([item], []));
+
+    expect(graph.roots[0]!.approvalState).toBe("pending");
+    expect(graph.roots[0]!.approvalRequest).toBe("Ship ENG-1 to production?");
+  });
+
+  it("leaves the synthetic root without lifecycle state — it has no Todo", () => {
+    const live = session("live1", { status: "running" });
+    const graph = buildOperationsGraph(sources([], [live]));
+
+    expect(graph.roots[0]!.kind).toBe("unassigned");
+    expect(graph.roots[0]!.approvalState).toBeNull();
+    expect(graph.roots[0]!.approvalRequest).toBeNull();
+  });
+
   it("exports the same active set the filter uses", () => {
     expect([...ACTIVE_TODO_STATUSES].sort()).toEqual([
       "assigned",
@@ -143,6 +163,8 @@ describe("active-status filtering", () => {
       department: "engineering",
       priority: 1,
       updatedAt: "2026-07-26T08:30:00.000Z",
+      approvalState: null,
+      approvalRequest: null,
       sessionCount: 0,
     }]);
   });
@@ -250,6 +272,8 @@ describe("unassigned live grouping", () => {
       department: null,
       priority: null,
       updatedAt: null,
+      approvalState: null,
+      approvalRequest: null,
       sessionCount: 2,
     }]);
     expect(graph.sessions.map((node) => node.id)).toEqual(["live1", "live2"]);

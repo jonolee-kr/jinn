@@ -24,7 +24,7 @@
 
 import type { Session } from "../shared/types.js";
 import { listSessions, listSessionsByWorkItem } from "../sessions/registry.js";
-import { listWorkItems, type WorkItem, type WorkItemStatus } from "../work-items/store.js";
+import { listWorkItems, type ApprovalState, type WorkItem, type WorkItemStatus } from "../work-items/store.js";
 
 /** Todo statuses that represent open, operator-visible work. `backlog` has not
  *  started; `done`/`cancelled` are closed. */
@@ -60,6 +60,11 @@ export interface OperationsRootNode {
   department: string | null;
   priority: number | null;
   updatedAt: string | null;
+  /** Gates the panel's approval verbs — they appear only when `pending`. */
+  approvalState: ApprovalState | null;
+  /** WHAT is being approved. Emitted so the operator never approves blind;
+   *  without it the panel would offer a decision with no question attached. */
+  approvalRequest: string | null;
   /** Session nodes emitted under this root. */
   sessionCount: number;
 }
@@ -134,6 +139,8 @@ function todoRoot(item: WorkItem, sessionCount: number): OperationsRootNode {
     department: item.department,
     priority: item.priority,
     updatedAt: item.updatedAt,
+    approvalState: item.approvalState,
+    approvalRequest: item.approvalRequest,
     sessionCount,
   };
 }
@@ -148,6 +155,10 @@ function unassignedRoot(sessionCount: number): OperationsRootNode {
     department: null,
     priority: null,
     updatedAt: null,
+    // The synthetic root has no Todo behind it, so it carries no lifecycle
+    // state and stays non-interactive.
+    approvalState: null,
+    approvalRequest: null,
     sessionCount,
   };
 }

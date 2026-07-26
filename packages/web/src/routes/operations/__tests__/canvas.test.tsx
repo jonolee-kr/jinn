@@ -41,6 +41,8 @@ const GRAPH: OperationsGraphWire = {
     department: "engineering",
     priority: 1,
     updatedAt: "2026-07-26T08:30:00.000Z",
+    approvalState: null,
+    approvalRequest: null,
     sessionCount: 1,
   }],
   sessions: [{
