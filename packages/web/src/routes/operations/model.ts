@@ -91,24 +91,43 @@ export function rootStatusMeta(root: OperationsRootWire): StatusMeta {
 }
 
 /**
- * Short, scannable id fragment — the first UUID segment. Enough to tell two
- * untitled sessions apart without printing 36 characters on a node.
+ * Short, scannable id fragment — the first UUID segment.
+ *
+ * DISPLAY TEXT ONLY. Never use this for navigation, node identity, edge
+ * resolution or selection: a truncated id in an href produces a link that looks
+ * right and silently goes nowhere. Every functional path takes `session.id`.
  */
 export function shortSessionId(id: string): string {
   return id.split("-")[0]?.slice(0, 8) || id
 }
 
 /**
- * A session's display name.
+ * A session's display name: `title` → employee/engine identity → short form.
  *
- * `title` is the identity every other surface in the app uses. When a session
- * has none, fall back to a short-form label rather than a raw UUID — the
- * employee and engine are already rendered adjacent on every surface (node
- * caption, list sub-line, detail header), so folding them in here would repeat
- * rather than inform.
+ * `title` is what every other surface in the app uses. The payload carries no
+ * prompt content (data minimization), so an untitled session falls back to the
+ * human identity working it, disambiguated by the short id — two untitled
+ * sessions from the same employee must not render as the same string. The last
+ * rung keeps an anonymous session scannable instead of a 36-char UUID.
  */
 export function sessionLabel(session: OperationsSessionWire): string {
-  return session.title?.trim() || `Session ${shortSessionId(session.id)}`
+  const title = session.title?.trim()
+  if (title) return title
+  const identity = session.employee?.trim() || session.engine?.trim()
+  const short = shortSessionId(session.id)
+  return identity ? `${identity} · ${short}` : `Session ${short}`
+}
+
+/**
+ * Accessible name for a session node. Skips the employee when the display name
+ * already leads with it, so an untitled node does not announce as
+ * "forge · 82d503da — forge, Running".
+ */
+export function sessionAriaLabel(session: OperationsSessionWire): string {
+  const label = sessionLabel(session)
+  const who = session.employee ?? "Direct"
+  const state = sessionStatusMeta(session.status).label
+  return label.startsWith(who) ? `${label} — ${state}` : `${label} — ${who}, ${state}`
 }
 
 export interface SessionTreeNode {

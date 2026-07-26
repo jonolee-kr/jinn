@@ -1,6 +1,6 @@
 import dagre from "@dagrejs/dagre"
 import type { Edge, Node } from "@xyflow/react"
-import { rootStatusMeta, sessionLabel, sessionStatusMeta, type OperationsGraphWire } from "./model"
+import { rootStatusMeta, sessionAriaLabel, type OperationsGraphWire } from "./model"
 
 /**
  * ENG-1 — top-down dagre layout for the Operations canvas.
@@ -72,7 +72,7 @@ export function buildOperationsLayout(
       draggable: false,
       focusable: true,
       ariaRole: "button",
-      ariaLabel: `${sessionLabel(session)} — ${session.employee ?? "Direct"}, ${sessionStatusMeta(session.status).label}`,
+      ariaLabel: sessionAriaLabel(session),
     })),
   ]
 

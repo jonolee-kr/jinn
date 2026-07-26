@@ -306,3 +306,80 @@ describe("/operations keyboard path to Open in Chat", () => {
     await waitFor(() => expect(document.activeElement).toBe(row))
   })
 })
+
+/**
+ * The short id is DISPLAY TEXT ONLY. A truncated id leaking into navigation
+ * produces a link that looks correct and silently opens nothing — the kind of
+ * bug that survives review because the UI still reads fine. These lock the full
+ * opaque id into every functional path while the label stays shortened.
+ */
+describe("/operations short label vs. full session id", () => {
+  const FULL_ID = "82d503da-d1f4-4ebb-ac4b-479054af0598"
+  const SHORT_LABEL = "forge · 82d503da"
+
+  const UNTITLED_GRAPH: OperationsGraphWire = {
+    roots: [{ ...GRAPH.roots[0], sessionCount: 1 }],
+    sessions: [{
+      id: FULL_ID,
+      rootId: "ENG-1",
+      parentId: "ENG-1",
+      parentSessionId: null,
+      workItemId: "ENG-1",
+      title: null,
+      employee: "forge",
+      engine: "claude",
+      model: "claude-opus-5",
+      status: "running",
+      lastActivity: "2026-07-26T09:00:00.000Z",
+      totalCost: 0,
+      totalTurns: 1,
+    }],
+    nodeCap: 500,
+    truncated: false,
+    omitted: 0,
+  }
+
+  it("shows the shortened label but links Open in Chat to the FULL id", async () => {
+    getOperationsGraph.mockResolvedValue(UNTITLED_GRAPH)
+
+    renderPage()
+
+    const row = await screen.findByRole("button", { name: new RegExp(SHORT_LABEL) })
+    // The row really is displaying the short form, not the raw UUID.
+    expect(row.textContent).toContain(SHORT_LABEL)
+    expect(row.textContent).not.toContain(FULL_ID)
+
+    await userEvent.click(row)
+
+    const link = screen.getByRole("link", { name: /Open in Chat/ })
+    expect(link.getAttribute("href")).toBe(`/?session=${FULL_ID}`)
+    // Belt and braces: the truncated form must never be the whole id in the href.
+    expect(link.getAttribute("href")).not.toBe("/?session=82d503da")
+  })
+
+  it("keeps the full id in the detail panel's metadata", async () => {
+    getOperationsGraph.mockResolvedValue(UNTITLED_GRAPH)
+
+    renderPage()
+
+    await userEvent.click(await screen.findByRole("button", { name: new RegExp(SHORT_LABEL) }))
+
+    const panel = screen.getByRole("complementary", { name: `Session details: ${SHORT_LABEL}` })
+    expect(panel.textContent).toContain(FULL_ID)
+  })
+
+  it("keeps the full id as the canvas node identity", async () => {
+    stubViewport({ narrow: false })
+    getOperationsGraph.mockResolvedValue(UNTITLED_GRAPH)
+
+    const { container } = renderPage()
+
+    await waitFor(() => expect(container.querySelector(".react-flow")).toBeTruthy())
+    // Node identity, edge resolution and selection all key off this attribute.
+    expect(container.querySelector(`[data-id="${FULL_ID}"]`)).toBeTruthy()
+    expect(container.querySelector('[data-id="82d503da"]')).toBeNull()
+
+    const node = container.querySelector(`[data-id="${FULL_ID}"]`) as HTMLElement
+    expect(node.getAttribute("aria-label")).toBe(`${SHORT_LABEL} — Running`)
+  })
+})

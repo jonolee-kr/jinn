@@ -5,6 +5,7 @@ import {
   findRoot,
   findSession,
   rootStatusMeta,
+  sessionAriaLabel,
   sessionLabel,
   sessionStatusMeta,
   shortSessionId,
@@ -151,19 +152,50 @@ describe("labels and lookups", () => {
   // The payload carries no promptExcerpt (data minimization), so an untitled
   // session must still read as something a person can scan — never a raw
   // 36-char UUID on a canvas node or in the detail header.
-  it("falls back to a short-form label for an untitled session, never a raw UUID", () => {
-    const uuid = "82d503da-d1f4-4ebb-ac4b-479054af0598"
+  const UUID = "82d503da-d1f4-4ebb-ac4b-479054af0598"
 
-    expect(sessionLabel(session(uuid, { title: null }))).toBe("Session 82d503da")
-    expect(sessionLabel(session(uuid, { title: "   " }))).toBe("Session 82d503da")
-    expect(sessionLabel(session(uuid, { title: null }))).not.toContain(uuid)
+  it("falls back to the employee identity for an untitled session", () => {
+    expect(sessionLabel(session(UUID, { title: null, employee: "forge" }))).toBe("forge · 82d503da")
+    expect(sessionLabel(session(UUID, { title: "   ", employee: "forge" }))).toBe("forge · 82d503da")
   })
 
-  it("keeps untitled labels distinguishable between sessions", () => {
-    const first = sessionLabel(session("82d503da-d1f4-4ebb-ac4b-479054af0598", { title: null }))
-    const second = sessionLabel(session("c17c4a7f-e6e3-4b9c-971f-e3d183ad7875", { title: null }))
+  it("falls back to the engine when there is no employee", () => {
+    expect(sessionLabel(session(UUID, { title: null, employee: null, engine: "claude" }))).toBe(
+      "claude · 82d503da",
+    )
+  })
+
+  it("falls back to the short form when there is no identity at all", () => {
+    expect(sessionLabel(session(UUID, { title: null, employee: null, engine: "" }))).toBe(
+      "Session 82d503da",
+    )
+  })
+
+  it("never renders a raw UUID as the display name", () => {
+    for (const overrides of [
+      { title: null, employee: "forge" },
+      { title: null, employee: null },
+      { title: null, employee: null, engine: "" },
+    ]) {
+      expect(sessionLabel(session(UUID, overrides))).not.toContain(UUID)
+    }
+  })
+
+  it("keeps untitled labels distinguishable, even for the same employee", () => {
+    const first = sessionLabel(session(UUID, { title: null, employee: "forge" }))
+    const second = sessionLabel(
+      session("c17c4a7f-e6e3-4b9c-971f-e3d183ad7875", { title: null, employee: "forge" }),
+    )
 
     expect(first).not.toBe(second)
+  })
+
+  it("does not repeat the employee in a node's accessible name", () => {
+    expect(sessionAriaLabel(session(UUID, { title: "Implement", employee: "forge", status: "running" })))
+      .toBe("Implement — forge, Running")
+    // Untitled: the label already leads with the employee, so it is not repeated.
+    expect(sessionAriaLabel(session(UUID, { title: null, employee: "forge", status: "running" })))
+      .toBe("forge · 82d503da — Running")
   })
 
   it("shortens any id shape without throwing", () => {
