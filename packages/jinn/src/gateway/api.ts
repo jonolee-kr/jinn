@@ -6015,11 +6015,15 @@ export async function handleApiRequest(
         attachments = resolved.attachments;
       }
       try {
-        await connector.sendMessage(
-          { channel: body.channel, thread: body.thread },
-          redactText(String(body.text)),
-          attachments,
-        );
+        const target = { channel: body.channel, thread: body.thread };
+        const text = redactText(String(body.text));
+        // A named thread has to reach the transport. sendMessage posts at the
+        // channel ROOT by design — the proxy route above picks between the two
+        // deliberately — so the choice belongs here, not inside sendMessage:
+        // dropping the thread would publish a threaded file to the whole
+        // channel, wider than the caller asked for.
+        if (body.thread) await connector.replyMessage(target, text, attachments);
+        else await connector.sendMessage(target, text, attachments);
       } catch (err) {
         // Never report a send that did not happen — surface the transport error.
         const detail = err instanceof Error ? err.message : String(err);
