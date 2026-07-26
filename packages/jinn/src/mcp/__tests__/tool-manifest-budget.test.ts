@@ -10,10 +10,17 @@ import { projectPiToolManifest } from "../../engines/pi-mcp.js";
 const MAX_MANIFEST_TOKENS = 4911;
 // Exact gate: js-tiktoken 1.0.21 with its local o200k_base ranks. The provider
 // projection is the OpenAI Responses API function-tool request shape pinned on 2026-07-12.
+// Re-attested for JSL-23, MEASURED from the built manifests (never hand-written):
+// delegate_task gained a `verifyPolicy` property, and the employee-fit instruction
+// it duplicated in two places (top-level description + `employee` property) was
+// collapsed into the top-level description alone. The property is not free — the
+// binding Pi manifest moved 4909 → 4911, spending the 2 tokens of headroom the
+// previous rebase left. Pi now sits EXACTLY on the cap: any further tool prose must
+// pay for itself by removing prose elsewhere.
 const ATTESTED = {
-  rpc: { tokens: 4482, sha256: "e8c6fb5862a71902b66641a0e3e515d1199602c07bf22bb1ad0d85370571e449" },
-  pi: { tokens: 4909, sha256: "da38177f89d2ddc01c7b3454bd659b5da157d3326bf324e86ad5c7ab58f2371b" },
-  openai: { tokens: 4654, sha256: "c9d8605abc1e8567e4742138a1988f770c80110f33a8e96ca0e05d329d6de135" },
+  rpc: { tokens: 4484, sha256: "71d55d8b1f8ccc69c7813ce93d9e92ccd6e31406bba446582084f690cb54d7fa" },
+  pi: { tokens: 4911, sha256: "630565e2a3cbb0cf03591a849dc317b725f7858e7892e9180524d3e83cdcbf3c" },
+  openai: { tokens: 4656, sha256: "b0f7a522204cec808a2ef0556addbce7b712e731b032122ded218c320b6f4dd8" },
 } as const;
 
 type TokenizerLoader = () => Promise<[{ Tiktoken: typeof import("js-tiktoken/lite").Tiktoken }, { default: typeof import("js-tiktoken/ranks/o200k_base").default }]>;

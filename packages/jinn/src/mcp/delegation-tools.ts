@@ -51,6 +51,18 @@ function optionalStringArray(args: Record<string, unknown>, name: string): strin
   return value.map((entry) => (entry as string).trim());
 }
 
+/** Shape-only guard. The INTERIOR is deliberately not validated here — the
+ *  route is the single validation authority for verifyPolicy, and a second
+ *  divergent validator is exactly the drift this tool must not introduce. */
+function optionalObject(args: Record<string, unknown>, name: string): Record<string, unknown> | undefined {
+  const value = args[name];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new JinnMcpToolError(`${name} must be a JSON object when provided`);
+  }
+  return value as Record<string, unknown>;
+}
+
 function asText(body: unknown, max = 2000): string {
   const text = typeof body === "string" ? body : JSON.stringify(body);
   return text.length > max ? `${text.slice(0, max)}…` : text;
@@ -93,17 +105,17 @@ function delegationFailure(status: number, body: unknown): JinnMcpToolError {
 export function buildDelegationTools(): JinnMcpTool[] {
   const delegateTask: JinnMcpTool = {
     name: "delegate_task",
+    // Manifest prose is budgeted (see tool-manifest-budget.test.ts): the
+    // employee-fit instruction lives HERE only, and the roster pointer +
+    // "employee or engine" rule live only in the handler error below, which
+    // fires exactly when a caller gets it wrong.
     description:
-      "Delegate TRACKED company work to an existing Todo (workItemId) or a new one. Use idempotencyKey for retries. END YOUR TURN; never poll. Choose employee by role/persona fit.",
+      "Delegate TRACKED company work to an existing Todo (workItemId) or a new one. idempotencyKey for retries. END YOUR TURN; never poll. Choose employee by role/persona fit.",
     inputSchema: {
       type: "object",
       properties: {
         task: { type: "string" },
-        employee: {
-          type: "string",
-          description:
-            "Employee slug; choose by role/persona fit from list_employees/find_employees. Provide this or engine.",
-        },
+        employee: { type: "string" },
         engine: { type: "string" },
         model: { type: "string" },
         effortLevel: { type: "string" },
@@ -113,6 +125,14 @@ export function buildDelegationTools(): JinnMcpTool[] {
         attachments: {
           type: "array",
           items: { type: "string" },
+        },
+        // Terse by budget: shape, new-Todos-only (workItemId names the EXISTING
+        // Todo above, so the two are mutually exclusive — the route 400s on the
+        // combination), and the unlinked-verifier rule. The full contract lives
+        // in canReviewWorkItemDone's errors, which fire at the point of misuse.
+        verifyPolicy: {
+          type: "object",
+          description: "new Todos only: mode, maxRounds?, verifier.employee; verifier closes unlinked",
         },
       },
       required: ["task"],
@@ -129,6 +149,10 @@ export function buildDelegationTools(): JinnMcpTool[] {
       }
       const attachments = optionalStringArray(args, "attachments");
       if (attachments !== undefined) body.attachments = attachments;
+      // Forwarded OUTSIDE the string allowlist above (like attachments): a
+      // non-string arg would be silently dropped by that loop.
+      const verifyPolicy = optionalObject(args, "verifyPolicy");
+      if (verifyPolicy !== undefined) body.verifyPolicy = verifyPolicy;
       if (!body.employee && !body.engine) {
         throw new JinnMcpToolError(
           "provide employee or engine — delegate to a named employee (list_employees / find_employees show the roster) or to a bare engine.",

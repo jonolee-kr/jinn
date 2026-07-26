@@ -71,12 +71,39 @@ describe("delegate_task — registry + schema", () => {
     expect(t.inputSchema.required).toEqual(["task"]);
     const props = t.inputSchema.properties as Record<string, { type: string; items?: { type: string } }>;
     expect(props.attachments).toMatchObject({ type: "array", items: { type: "string" } });
+    expect(props.verifyPolicy).toMatchObject({ type: "object" });
     for (const [name, prop] of Object.entries(props)) {
-      if (name !== "attachments") expect(prop.type).toBe("string");
+      if (name !== "attachments" && name !== "verifyPolicy") expect(prop.type).toBe("string");
     }
     expect(Object.keys(t.inputSchema.properties).sort()).toEqual(
-      ["attachments", "effortLevel", "employee", "engine", "idempotencyKey", "model", "task", "title", "workItemId"].sort(),
+      [
+        "attachments",
+        "effortLevel",
+        "employee",
+        "engine",
+        "idempotencyKey",
+        "model",
+        "task",
+        "title",
+        "verifyPolicy",
+        "workItemId",
+      ].sort(),
     );
+  });
+
+  // (a) JSL-23 — the review policy must be REACHABLE from the tool. It was absent
+  // from the schema, so no caller could name a verifier at delegation time. The
+  // wording is budget-terse (tool-manifest-budget.test.ts caps the manifest) and
+  // carries three facts only: the shape, new-Todos-only — workItemId is the
+  // existing-Todo selector in the tool description, and the route 400s on the
+  // combination — and that the verifier closes it from an unlinked session. The
+  // full contract is taught by canReviewWorkItemDone's errors, at the point of misuse.
+  it("exposes verifyPolicy with a terse description carrying shape, scope, and the unlinked rule", () => {
+    const props = delegateTool().inputSchema.properties as Record<string, unknown>;
+    expect(props.verifyPolicy).toEqual({
+      type: "object",
+      description: "new Todos only: mode, maxRounds?, verifier.employee; verifier closes unlinked",
+    });
   });
 
   it("teaches the division of labor and the end-turn protocol in its description", () => {
@@ -88,11 +115,16 @@ describe("delegate_task — registry + schema", () => {
     expect(d).toMatch(/role\/persona fit/);
   });
 
-  it("teaches employee selection in the compact employee schema field", () => {
-    const props = delegateTool().inputSchema.properties as Record<string, { description?: string }>;
-    expect(props.employee.description).toBe(
-      "Employee slug; choose by role/persona fit from list_employees/find_employees. Provide this or engine.",
-    );
+  // JSL-23 — the employee-fit instruction used to appear TWICE in this one tool
+  // (top-level description + `employee` property). The manifest token budget
+  // cannot carry it twice, so it lives in exactly one place. The roster pointer
+  // and the employee-or-engine rule are taught by the handler error instead —
+  // locked below by "requires task, and one of employee/engine".
+  it("teaches employee selection once, in the description rather than duplicated on the property", () => {
+    const t = delegateTool();
+    expect(t.description).toMatch(/Choose employee by role\/persona fit/);
+    const props = t.inputSchema.properties as Record<string, unknown>;
+    expect(props.employee).toEqual({ type: "string" });
   });
 });
 
@@ -153,6 +185,42 @@ describe("delegate_task — unit (stub gateway)", () => {
     expect(hint).toContain("sess-1");
     expect(hint).toMatch(/END YOUR TURN/);
     expect(hint).toMatch(/read_session/);
+  });
+
+  // (a) JSL-23 — the handler forwarded a FIXED allowlist of STRING keys, so a
+  // verifyPolicy object was silently dropped on the floor. It must arrive at the
+  // route byte-for-byte: the route is the single validation authority, so the
+  // tool re-validates nothing about the interior.
+  it("forwards verifyPolicy to the route verbatim — object, nested verifier, and all", async () => {
+    const { calls, ctx } = stub(
+      () => ({ status: 201, body: { workItemId: "wi_v", sessionId: "sess-v", engine: "codex", status: "running" } }),
+      "caller-1",
+    );
+    const policy = { mode: "verify", maxRounds: 2, verifier: { employee: "sentinel" } };
+    await delegateTool().handler({ task: "Do the thing", employee: "qa-emp", verifyPolicy: policy }, ctx);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toEqual({ task: "Do the thing", employee: "qa-emp", verifyPolicy: policy });
+  });
+
+  it("omits verifyPolicy entirely when it is not supplied (no null litter in the body)", async () => {
+    const { calls, ctx } = stub(
+      () => ({ status: 201, body: { workItemId: "wi_n", sessionId: "sess-n", engine: "codex", status: "running" } }),
+      "caller-1",
+    );
+    await delegateTool().handler({ task: "t", employee: "qa-emp", verifyPolicy: null }, ctx);
+    expect(calls[0].body).toEqual({ task: "t", employee: "qa-emp" });
+  });
+
+  it("rejects a non-object verifyPolicy locally — shape only, zero round trips", async () => {
+    const { calls, ctx } = stub(() => ({ status: 200, body: {} }), "caller-1");
+    await expect(delegateTool().handler({ task: "t", employee: "e", verifyPolicy: "verify" }, ctx)).rejects.toThrow(
+      /verifyPolicy must be a JSON object when provided/,
+    );
+    await expect(delegateTool().handler({ task: "t", employee: "e", verifyPolicy: ["verify"] }, ctx)).rejects.toThrow(
+      /verifyPolicy must be a JSON object when provided/,
+    );
+    expect(calls).toHaveLength(0);
   });
 
   it("maps a structured 400 readably (self-correction) and surfaces the preserved intent on a 502", async () => {

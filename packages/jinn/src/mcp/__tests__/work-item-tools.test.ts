@@ -599,6 +599,146 @@ describe("work-item tools — integration against the real API + store", () => {
     expect(closed.workItem.status).toBe("done");
   });
 
+  // JSL-23 (h) — a Todo's named verifyPolicy verifier is authorized by EMPLOYEE
+  // IDENTITY alone. Before this, done-authorization read only session topology, so a
+  // named verifier with no parent/delegator relationship to the Todo got a flat 403
+  // and the whole verifyPolicy feature was decorative.
+  it("authorizes the named verifyPolicy verifier from an unlinked session", async () => {
+    const executor = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-executor", title: "vp executor", employee: "platform-dev" });
+    const verifier = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-verifier", title: "vp verifier", employee: "platform-manager" });
+    const item = store.createWorkItem({
+      title: "Named verifier closes it",
+      status: "in_review",
+      source: "delegation",
+      assignee: "platform-dev",
+      verifyPolicy: { mode: "verify", maxRounds: 2, verifier: { employee: "platform-manager" } },
+    });
+    store.linkSession(item.id, executor.id);
+
+    const closed = (await tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(verifier.id))) as {
+      workItem: { status: string };
+    };
+    expect(closed.workItem.status).toBe("done");
+    expect(store.getWorkItem(item.id)?.status).toBe("done");
+  });
+
+  // JSL-23 (i) — identity does NOT buy past the self-review ban. A named verifier
+  // whose session executed the Todo is still refused; that is why the contract is
+  // "review from an unlinked session" rather than "link the verifier in".
+  it("still refuses the named verifier when its own session is linked to the Todo", async () => {
+    const verifier = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-linked", title: "vp linked", employee: "platform-manager" });
+    const item = store.createWorkItem({
+      title: "Verifier executed it",
+      status: "in_review",
+      source: "delegation",
+      assignee: "platform-dev",
+      verifyPolicy: { mode: "verify", verifier: { employee: "platform-manager" } },
+    });
+    store.linkSession(item.id, verifier.id);
+
+    await expect(tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(verifier.id))).rejects.toThrow(
+      /self-review ban.*human review surface.*NOT linked to the Todo/s,
+    );
+    expect(store.getWorkItem(item.id)?.status).toBe("in_review");
+  });
+
+  // JSL-23 (j) — the new branch is keyed to the NAMED verifier, not to "any employee".
+  it("still refuses an employee who is not the named verifier", async () => {
+    const executor = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-exec-2", title: "vp exec 2", employee: "platform-dev" });
+    const stranger = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-stranger", title: "vp stranger", employee: "outsider" });
+    const item = store.createWorkItem({
+      title: "Not yours to close",
+      status: "in_review",
+      source: "delegation",
+      assignee: "platform-dev",
+      verifyPolicy: { mode: "verify", verifier: { employee: "platform-manager" } },
+    });
+    store.linkSession(item.id, executor.id);
+
+    await expect(tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(stranger.id))).rejects.toThrow(
+      /is not an authorized reviewer for Todo .*named verifyPolicy verifier/s,
+    );
+    expect(store.getWorkItem(item.id)?.status).toBe("in_review");
+  });
+
+  // JSL-23 (k) — employee-level self-review ban. The session ban above is
+  // session-granular, so naming the assignee as its own verifier would otherwise let
+  // them close their own work from a second, unlinked session.
+  it("refuses a named verifier who is also the Todo's assignee", async () => {
+    const second = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-self", title: "vp self", employee: "platform-dev" });
+    const item = store.createWorkItem({
+      title: "Verifier is the assignee",
+      status: "in_review",
+      source: "delegation",
+      assignee: "platform-dev",
+      verifyPolicy: { mode: "verify", verifier: { employee: "platform-dev" } },
+    });
+
+    await expect(tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(second.id))).rejects.toThrow(
+      /"platform-dev" is both the assignee and the verifyPolicy verifier.*cannot verify its own work/s,
+    );
+    expect(store.getWorkItem(item.id)?.status).toBe("in_review");
+  });
+
+  // JSL-23 (l) — the in_review precondition is checked first and identity never
+  // bypasses it; a named verifier cannot shortcut executing → done.
+  it("refuses the named verifier while the Todo is not yet in_review", async () => {
+    const verifier = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-early", title: "vp early", employee: "platform-manager" });
+    const item = store.createWorkItem({
+      title: "Too early to close",
+      status: "executing",
+      source: "delegation",
+      assignee: "platform-dev",
+      verifyPolicy: { mode: "verify", verifier: { employee: "platform-manager" } },
+    });
+
+    await expect(tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(verifier.id))).rejects.toThrow(
+      /requires an authorized reviewer and an item already in_review.*executing → done/s,
+    );
+    expect(store.getWorkItem(item.id)?.status).toBe("executing");
+  });
+
+  // JSL-23 (m) — backward compatibility. The verifier branch is additive and sits
+  // last, so with no policy every pre-existing topology path authorizes exactly as
+  // before: parent-of-executor, delegator sourceRef, and session-source sourceRef.
+  it("leaves the pre-existing reviewer paths authorizing unchanged when verifyPolicy is null", async () => {
+    const parent = registry.createSession({ engine: "codex", source: "web", sourceRef: "compat-parent", title: "compat parent", employee: "platform-manager" });
+    const child = registry.createSession({
+      engine: "codex",
+      source: "web",
+      sourceRef: "compat-child",
+      title: "compat child",
+      employee: "platform-dev",
+      parentSessionId: parent.id,
+    });
+    const byParent = store.createWorkItem({ title: "Parent closes it", status: "in_review", source: "delegation" });
+    store.linkSession(byParent.id, child.id);
+    expect(store.getWorkItem(byParent.id)?.verifyPolicy).toBeNull();
+
+    const delegator = registry.createSession({ engine: "codex", source: "web", sourceRef: "compat-delegator", title: "compat delegator", employee: "platform-manager" });
+    const byDelegator = store.createWorkItem({
+      title: "Delegator closes it",
+      status: "in_review",
+      source: "delegation",
+      sourceRef: `delegate:${delegator.id}:compat`,
+    });
+
+    const author = registry.createSession({ engine: "codex", source: "web", sourceRef: "compat-author", title: "compat author", employee: "platform-manager" });
+    const byAuthor = store.createWorkItem({
+      title: "Author closes it",
+      status: "in_review",
+      source: "session",
+      sourceRef: `session:${author.id}:compat`,
+    });
+
+    for (const [item, closer] of [[byParent, parent], [byDelegator, delegator], [byAuthor, author]] as const) {
+      const closed = (await tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(closer.id))) as {
+        workItem: { status: string };
+      };
+      expect(closed.workItem.status).toBe("done");
+    }
+  });
+
   it("enforces Todo status ownership and forbids backlog to done through an agent caller", async () => {
     const owner = registry.createSession({ engine: "codex", source: "web", sourceRef: "owner", title: "owner", employee: "platform-dev" });
     const other = registry.createSession({ engine: "codex", source: "web", sourceRef: "other", title: "other", employee: "other-dev" });

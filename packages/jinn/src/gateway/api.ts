@@ -1914,12 +1914,28 @@ function canReviewWorkItemDone(session: Session, item: WorkItem, linked: Session
     return { ok: false, error: `marking a Todo done through MCP requires an authorized reviewer and an item already in_review; use the human review surface for ${item.status} → done` };
   }
   if (linked.some((s) => s.id === session.id)) {
-    return { ok: false, error: `session ${session.id} executed work item ${item.id} and cannot mark it done — a reviewer does (self-review ban); use the human review surface / a reviewer session to mark done` };
+    return { ok: false, error: `session ${session.id} executed work item ${item.id} and cannot mark it done — a reviewer does (self-review ban); use the human review surface / a reviewer session to mark done. A named verifyPolicy verifier reviews from a session NOT linked to the Todo` };
   }
   if (linked.some((s) => s.parentSessionId === session.id)) return { ok: true };
   if (item.sourceRef?.startsWith(`delegate:${session.id}:`)) return { ok: true };
   if (item.source === 'session' && item.sourceRef?.startsWith(`session:${session.id}:`)) return { ok: true };
-  return { ok: false, error: `session ${session.id} is not an authorized reviewer for Todo ${item.id}; use the human review surface or the parent reviewer session` };
+  // A Todo's named verifyPolicy verifier is authorized by EMPLOYEE IDENTITY
+  // alone — no work-item linkage, which the self-review ban above (and the
+  // session-granular one in transitions.ts) makes disqualifying anyway, so a
+  // verifier reviews from an unlinked session. Last among the branches so it is
+  // purely additive: every session that authorized before still does.
+  //
+  // Deliberately a DIFFERENT surface from approval routing:
+  // resolveApprovalRouteTarget ignores verifyPolicy and routes approvals up the
+  // org hierarchy. Done-authorization and approval routing stay distinct.
+  const namedVerifier = item.verifyPolicy?.verifier?.employee;
+  if (namedVerifier && session.employee === namedVerifier) {
+    if (item.assignee === namedVerifier) {
+      return { ok: false, error: `employee "${namedVerifier}" is both the assignee and the verifyPolicy verifier of Todo ${item.id} and cannot verify its own work (self-review ban); reassign the Todo or name a different verifier` };
+    }
+    return { ok: true };
+  }
+  return { ok: false, error: `session ${session.id} is not an authorized reviewer for Todo ${item.id}; use the human review surface, the parent reviewer session, or a session whose employee is the Todo's named verifyPolicy verifier` };
 }
 
 function authorizeAgentWorkItemStatus(caller: WorkItemCaller, item: WorkItem, target: WorkItemStatus): { ok: true } | { ok: false; status: 403; error: string } {
@@ -4488,6 +4504,22 @@ export async function handleApiRequest(
           }, 400);
         }
       }
+      // The review policy is validated HERE — this route is its single
+      // validation authority (delegate_task forwards the object as-is), and
+      // sitting in this block keeps a bad policy a 400 rather than a 500 from
+      // the mint's try/catch below. Undefined/null yields value: null, so
+      // callers that never pass a policy are unaffected.
+      const verifyPolicy = validateVerifyPolicy(body.verifyPolicy);
+      if (!verifyPolicy.ok) return badRequest(res, verifyPolicy.error);
+      // A delegation never overwrites an existing Todo's policy: that Todo is
+      // canonical and its policy is authoritative. Refused rather than ignored
+      // so the caller learns the policy did not take effect.
+      if (verifyPolicy.value && typeof body.workItemId === "string" && body.workItemId.trim()) {
+        return badRequest(
+          res,
+          "verifyPolicy cannot be combined with workItemId — an existing Todo's review policy is authoritative; set it on the Todo surface (PATCH /api/work-items/:id) instead",
+        );
+      }
       const config = context.getConfig();
       let orgRegistry: Map<string, Employee> | undefined;
       let delegateEmployee: Employee | undefined;
@@ -4574,6 +4606,10 @@ export async function handleApiRequest(
               : `delegate:${callerRef}:${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
             assignee: employeeName ?? null,
             department: delegateEmployee?.department ?? null,
+            // Set on the MINT path only. A delegation onto an existing Todo
+            // never reaches here, so non-overwrite is structural — there is no
+            // write to guard against rather than a runtime check to forget.
+            verifyPolicy: verifyPolicy.value,
             // Slice-5 decision 7: the DELEGATING caller is the creator — the
             // operator, or the delegating session's resolved employee slug
             // (`session:<uuid>` only when that session carries no employee).

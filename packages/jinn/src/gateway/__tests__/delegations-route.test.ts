@@ -733,6 +733,93 @@ describe("POST /api/delegations — the transaction (happy paths)", () => {
     expect(reg.listSessions().length).toBe(beforeSessions + 1);
   });
 
+  // JSL-23 (b) — a delegation that NAMES a verifier must persist that policy on the
+  // Todo it mints. The policy was dropped between the route body and createWorkItem,
+  // so every delegated Todo minted with verifyPolicy null and the named verifier was
+  // then refused at done-authorization.
+  it("persists the exact verifyPolicy on the Todo it mints, in the same call", async () => {
+    const before = workItemCount();
+
+    const resp = await call("POST", "/api/delegations", {
+      employee: "qa-emp",
+      task: "Ship the fix",
+      verifyPolicy: { mode: "verify", maxRounds: 2, verifier: { employee: "qa-manager" } },
+    });
+
+    expect(resp.status).toBe(201);
+    expect(workItemCount()).toBe(before + 1);
+    expect(store.getWorkItem(resp.body.workItemId)?.verifyPolicy).toEqual({
+      mode: "verify",
+      maxRounds: 2,
+      verifier: { employee: "qa-manager" },
+    });
+  });
+
+  // JSL-23 (g) — backward compatibility: a delegation that names no policy still
+  // mints exactly as before, with verifyPolicy null rather than an empty object.
+  it("leaves verifyPolicy null when the delegation does not name one", async () => {
+    const resp = await call("POST", "/api/delegations", { employee: "qa-emp", task: "No policy here" });
+
+    expect(resp.status).toBe(201);
+    expect(store.getWorkItem(resp.body.workItemId)?.verifyPolicy).toBeNull();
+    expect(store.getWorkItem(resp.body.workItemId)).toMatchObject({
+      source: "delegation",
+      assignee: "qa-emp",
+      department: "qa",
+    });
+  });
+
+  // JSL-23 (e) — non-overwrite is STRUCTURAL: the existing-Todo branch never reaches
+  // the mint, so there is no write to guard rather than a runtime check to forget.
+  it("preserves an existing Todo's verifyPolicy when a delegation omits one", async () => {
+    const parentId = await createOperatorSession("policy-bearing Todo owner");
+    const item = store.createWorkItem({
+      title: "Already governed",
+      source: "session",
+      sourceRef: `session:${parentId}:governed`,
+      verifyPolicy: { mode: "verify", maxRounds: 3, verifier: { employee: "qa-manager" } },
+    });
+
+    const resp = await call(
+      "POST",
+      "/api/delegations",
+      { workItemId: item.id, engine: "codex", task: "Execute it" },
+      { [CALLER_SESSION_HEADER]: parentId, [CALLER_SESSION_CAPABILITY_HEADER]: ensureSessionCapability(parentId) },
+    );
+
+    expect(resp.status).toBe(201);
+    expect(store.getWorkItem(item.id)?.verifyPolicy).toEqual({
+      mode: "verify",
+      maxRounds: 3,
+      verifier: { employee: "qa-manager" },
+    });
+  });
+
+  // JSL-23 (f) — the replay receipt resolves BEFORE the mint, so a repeat must not
+  // duplicate the Todo nor re-apply (or drop) its policy.
+  it("replays a policy-bearing delegation without duplicating or altering the Todo", async () => {
+    const beforeItems = workItemCount();
+    const request = {
+      employee: "qa-emp",
+      task: "Exactly once, with a verifier",
+      idempotencyKey: "delegate-policy-once-7",
+      verifyPolicy: { mode: "verify", maxRounds: 2, verifier: { employee: "qa-manager" } },
+    };
+
+    const first = await call("POST", "/api/delegations", request);
+    const second = await call("POST", "/api/delegations", request);
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(200);
+    expect(second.body).toMatchObject({ workItemId: first.body.workItemId, replayed: true });
+    expect(workItemCount()).toBe(beforeItems + 1);
+    expect(store.getWorkItem(first.body.workItemId)?.verifyPolicy).toEqual({
+      mode: "verify",
+      maxRounds: 2,
+      verifier: { employee: "qa-manager" },
+    });
+  });
+
   it("passes managed attachments through to the delegated child engine turn", async () => {
     const filePath = path.join(tmpHome, "delegation-context.txt");
     fs.writeFileSync(filePath, "delegated context");
@@ -945,6 +1032,64 @@ describe("POST /api/delegations — validation BEFORE mint (400s never litter th
     expect(resp.status).toBe(400);
     expect(String(resp.body.error)).toMatch(/employee or engine/i);
     expect(workItemCount()).toBe(before);
+  });
+
+  // JSL-23 (c) — this route is the single validation authority for verifyPolicy
+  // (delegate_task forwards it shape-checked but uninspected). Validating BEFORE the
+  // mint is what keeps a bad policy a 400 rather than a 500 out of the mint's
+  // try/catch — and keeps the table clean.
+  it.each([
+    ["a missing mode", {}],
+    ["an unknown mode", { mode: "nope" }],
+    ["an out-of-range maxRounds", { mode: "verify", maxRounds: 99 }],
+    ["an unknown top-level key", { mode: "verify", reviewer: "qa-manager" }],
+    ["an empty verifier employee", { mode: "verify", verifier: { employee: "  " } }],
+    ["an unknown verifier key", { mode: "verify", verifier: { person: "qa-manager" } }],
+  ])("an invalid verifyPolicy (%s) is a 400 that mints nothing", async (_label, verifyPolicy) => {
+    const beforeItems = workItemCount();
+    const beforeSessions = reg.listSessions().length;
+
+    const resp = await call("POST", "/api/delegations", { employee: "qa-emp", task: "t", verifyPolicy });
+
+    expect(resp.status).toBe(400);
+    expect(String(resp.body.error)).toMatch(/verifyPolicy/);
+    expect(workItemCount()).toBe(beforeItems);
+    expect(reg.listSessions().length).toBe(beforeSessions);
+  });
+
+  // JSL-23 (d) — an existing Todo's review policy is authoritative. A delegation that
+  // also names one is REFUSED rather than silently ignored, so the caller learns
+  // their policy did not take effect.
+  it("verifyPolicy combined with workItemId is a 400 that leaves the existing policy untouched", async () => {
+    const parentId = await createOperatorSession("authoritative policy owner");
+    const item = store.createWorkItem({
+      title: "Its own policy is canonical",
+      source: "session",
+      sourceRef: `session:${parentId}:authoritative`,
+      verifyPolicy: { mode: "verify", maxRounds: 3, verifier: { employee: "qa-manager" } },
+    });
+    const beforeItems = workItemCount();
+
+    const resp = await call(
+      "POST",
+      "/api/delegations",
+      {
+        workItemId: item.id,
+        engine: "codex",
+        task: "t",
+        verifyPolicy: { mode: "verify", verifier: { employee: "qa-emp" } },
+      },
+      { [CALLER_SESSION_HEADER]: parentId, [CALLER_SESSION_CAPABILITY_HEADER]: ensureSessionCapability(parentId) },
+    );
+
+    expect(resp.status).toBe(400);
+    expect(String(resp.body.error)).toMatch(/verifyPolicy cannot be combined with workItemId/);
+    expect(store.getWorkItem(item.id)?.verifyPolicy).toEqual({
+      mode: "verify",
+      maxRounds: 3,
+      verifier: { employee: "qa-manager" },
+    });
+    expect(workItemCount()).toBe(beforeItems);
   });
 
   it("an unknown employee is a readable 400 naming the discovery surface, and mints nothing", async () => {
