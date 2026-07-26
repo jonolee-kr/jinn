@@ -4,12 +4,14 @@ import type {
   ConnectorCapabilities,
   ConnectorHealth,
   IncomingMessage,
+  OutboundAttachment,
   ReplyContext,
   SlackConnectorConfig,
   Target,
 } from "../../shared/types.js";
 import { buildReplyContext, deriveSessionKey, isOldSlackMessage } from "./threads.js";
 import { formatResponse, downloadAttachment } from "./format.js";
+import { resolveSlackChannelId, uploadSlackAttachments, type SlackFileApi } from "./upload.js";
 import { TMP_DIR } from "../../shared/paths.js";
 import { logger } from "../../shared/logger.js";
 
@@ -31,7 +33,8 @@ export class SlackConnector implements Connector {
     threading: true,
     messageEdits: true,
     reactions: true,
-    attachments: true,
+    attachmentsIn: true,
+    attachmentsOut: true,
   };
 
   /**
@@ -435,46 +438,83 @@ export class SlackConnector implements Connector {
     };
   }
 
-  async sendMessage(target: Target, text: string): Promise<string | undefined> {
-    if (!text || !text.trim()) return undefined;
+  async sendMessage(
+    target: Target,
+    text: string,
+    attachments?: readonly OutboundAttachment[],
+  ): Promise<string | undefined> {
+    return this.post("sendMessage", target, text, attachments, undefined);
+  }
+
+  async replyMessage(
+    target: Target,
+    text: string,
+    attachments?: readonly OutboundAttachment[],
+  ): Promise<string | undefined> {
+    return this.post("replyMessage", target, text, attachments, target.thread || target.messageTs);
+  }
+
+  private async post(
+    label: "sendMessage" | "replyMessage",
+    target: Target,
+    text: string,
+    attachments: readonly OutboundAttachment[] | undefined,
+    threadTs: string | undefined,
+  ): Promise<string | undefined> {
+    const hasAttachments = !!attachments?.length;
+    const chunks = text && text.trim() ? formatResponse(text).filter((chunk) => chunk.trim()) : [];
+    if (chunks.length === 0 && !hasAttachments) return undefined;
     try {
-      const chunks = formatResponse(text);
-      let lastTs: string | undefined;
-      for (const chunk of chunks) {
-        if (!chunk.trim()) continue;
-        const res = await this.app.client.chat.postMessage({
-          channel: target.channel,
-          text: chunk,
-        });
-        lastTs = res.ts;
-      }
-      return lastTs;
+      if (hasAttachments) return await this.postWithFiles(target, chunks, attachments!, threadTs);
+      return await this.postChunks(target.channel, chunks, threadTs);
     } catch (err) {
-      logger.error(`Slack sendMessage error: ${err instanceof Error ? err.message : err}`);
+      // An attachment send must fail loudly: swallowing the error here would
+      // leave the caller believing the files landed. Text-only sends keep the
+      // long-standing log-and-continue behaviour.
+      if (hasAttachments) throw err;
+      logger.error(`Slack ${label} error: ${err instanceof Error ? err.message : err}`);
       return undefined;
     }
   }
 
-  async replyMessage(target: Target, text: string): Promise<string | undefined> {
-    if (!text || !text.trim()) return undefined;
-    try {
-      const threadTs = target.thread || target.messageTs;
-      const chunks = formatResponse(text);
-      let lastTs: string | undefined;
-      for (const chunk of chunks) {
-        if (!chunk.trim()) continue;
-        const res = await this.app.client.chat.postMessage({
-          channel: target.channel,
-          thread_ts: threadTs,
-          text: chunk,
-        });
-        lastTs = res.ts;
-      }
-      return lastTs;
-    } catch (err) {
-      logger.error(`Slack replyMessage error: ${err instanceof Error ? err.message : err}`);
-      return undefined;
+  private async postChunks(
+    channel: string,
+    chunks: string[],
+    threadTs: string | undefined,
+  ): Promise<string | undefined> {
+    let lastTs: string | undefined;
+    for (const chunk of chunks) {
+      const res = await this.app.client.chat.postMessage({
+        channel,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        text: chunk,
+      });
+      lastTs = res.ts;
     }
+    return lastTs;
+  }
+
+  /**
+   * The files ride along as the upload's `initial_comment`, so text + files are
+   * one message. `files.completeUploadExternal` returns no message ts, so the
+   * returned id is only ever from trailing text chunks.
+   */
+  private async postWithFiles(
+    target: Target,
+    chunks: string[],
+    attachments: readonly OutboundAttachment[],
+    threadTs: string | undefined,
+  ): Promise<string | undefined> {
+    const api = this.app.client as unknown as SlackFileApi;
+    const channelId = await resolveSlackChannelId(api, target.channel);
+    const [comment, ...rest] = chunks;
+    await uploadSlackAttachments(api, channelId, attachments, {
+      ...(comment ? { comment } : {}),
+      ...(threadTs ? { threadTs } : {}),
+    });
+    // Anything past the first chunk follows as normal messages, so a long body
+    // is never silently truncated to fit one initial_comment.
+    return this.postChunks(channelId, rest, threadTs);
   }
 
   async addReaction(target: Target, emoji: string) {

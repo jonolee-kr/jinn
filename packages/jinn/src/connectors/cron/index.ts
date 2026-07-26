@@ -4,6 +4,7 @@ import type {
   ConnectorHealth,
   CronDelivery,
   IncomingMessage,
+  OutboundAttachment,
   ReplyContext,
   Target,
 } from "../../shared/types.js";
@@ -13,7 +14,8 @@ const capabilities: ConnectorCapabilities = {
   threading: false,
   messageEdits: false,
   reactions: false,
-  attachments: false,
+  attachmentsIn: false,
+  attachmentsOut: false,
 };
 
 export class CronConnector implements Connector {
@@ -30,13 +32,18 @@ export class CronConnector implements Connector {
   async stop(): Promise<void> {}
 
   getCapabilities(): ConnectorCapabilities {
-    return capabilities;
+    // Cron owns no transport of its own — it forwards to the configured
+    // delivery connector, so outbound file support is whatever that one has.
+    return {
+      ...capabilities,
+      attachmentsOut: this.resolveDelivery()?.getCapabilities().attachmentsOut ?? false,
+    };
   }
 
   getHealth(): ConnectorHealth {
     return {
       status: "running",
-      capabilities,
+      capabilities: this.getCapabilities(),
     };
   }
 
@@ -49,12 +56,12 @@ export class CronConnector implements Connector {
     };
   }
 
-  async sendMessage(target: Target, text: string): Promise<string | void> {
-    return this.forward(target, text, false);
+  async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | void> {
+    return this.forward(target, text, false, attachments);
   }
 
-  async replyMessage(target: Target, text: string): Promise<string | void> {
-    return this.forward(target, text, true);
+  async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | void> {
+    return this.forward(target, text, true, attachments);
   }
 
   async addReaction(): Promise<void> {}
@@ -62,8 +69,7 @@ export class CronConnector implements Connector {
   async removeReaction(): Promise<void> {}
 
   async editMessage(target: Target, text: string): Promise<void> {
-    if (!this.delivery) return;
-    const connector = this.connectors.get(this.delivery.connector);
+    const connector = this.resolveDelivery();
     if (!connector || !connector.getCapabilities().messageEdits) return;
     await connector.editMessage(target, text);
   }
@@ -72,10 +78,23 @@ export class CronConnector implements Connector {
     this.handler = handler;
   }
 
-  private async forward(target: Target, text: string, asReply: boolean): Promise<string | void> {
+  /** The connector cron delivers through, or undefined when unset/missing/self. */
+  private resolveDelivery(): Connector | undefined {
+    if (!this.delivery) return undefined;
+    const connector = this.connectors.get(this.delivery.connector);
+    // Never resolve to self — a delivery target named "cron" would recurse.
+    return connector === (this as Connector) ? undefined : connector;
+  }
+
+  private async forward(
+    target: Target,
+    text: string,
+    asReply: boolean,
+    attachments?: readonly OutboundAttachment[],
+  ): Promise<string | void> {
     if (!this.delivery) return undefined;
 
-    const connector = this.connectors.get(this.delivery.connector);
+    const connector = this.resolveDelivery();
     if (!connector) {
       logger.warn(`Cron delivery connector "${this.delivery.connector}" not found`);
       return undefined;
@@ -89,8 +108,8 @@ export class CronConnector implements Connector {
     };
 
     if (asReply) {
-      return connector.replyMessage(resolvedTarget, text);
+      return connector.replyMessage(resolvedTarget, text, attachments);
     }
-    return connector.sendMessage(resolvedTarget, text);
+    return connector.sendMessage(resolvedTarget, text, attachments);
   }
 }

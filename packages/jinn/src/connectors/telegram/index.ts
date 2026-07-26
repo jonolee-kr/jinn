@@ -9,10 +9,12 @@ import type {
   ConnectorCapabilities,
   ConnectorHealth,
   IncomingMessage,
+  OutboundAttachment,
   ReplyContext,
   Target,
   TelegramConnectorConfig,
 } from "../../shared/types.js";
+import { rejectOutboundAttachments } from "../shared/attachments.js";
 import { deriveSessionKey, buildReplyContext, isOldTelegramMessage } from "./threads.js";
 import { formatResponse, stripTelegramMarkdown } from "./format.js";
 import { logger } from "../../shared/logger.js";
@@ -40,7 +42,8 @@ export class TelegramConnector implements Connector {
     threading: false,
     messageEdits: true,
     reactions: false,
-    attachments: true,
+    attachmentsIn: true,
+    attachmentsOut: false,
   };
 
   private readonly sttConfig?: TelegramConnectorConfig["stt"];
@@ -377,7 +380,8 @@ export class TelegramConnector implements Connector {
     }
   }
 
-  async sendMessage(target: Target, text: string): Promise<string | undefined> {
+  async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     if (!text || !text.trim()) return undefined;
     const chunks = formatResponse(text);
     let lastMessageId: string | undefined;
@@ -389,7 +393,8 @@ export class TelegramConnector implements Connector {
     return lastMessageId;
   }
 
-  async replyMessage(target: Target, text: string): Promise<string | undefined> {
+  async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     if (!text || !text.trim()) return undefined;
     const replyToId =
       target.replyContext?.messageId != null

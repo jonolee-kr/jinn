@@ -15,8 +15,10 @@ import type {
   ConnectorCapabilities,
   ConnectorHealth,
   IncomingMessage,
+  OutboundAttachment,
   Target,
 } from "../../shared/types.js";
+import { rejectOutboundAttachments } from "../shared/attachments.js";
 import { logger } from "../../shared/logger.js";
 import { JINN_HOME } from "../../shared/paths.js";
 import { formatResponse } from "./format.js";
@@ -61,7 +63,8 @@ export class WhatsAppConnector implements Connector {
     threading: false,
     messageEdits: false,
     reactions: false,
-    attachments: true,
+    attachmentsIn: true,
+    attachmentsOut: false,
   };
 
   constructor(config: WhatsAppConnectorConfig) {
@@ -185,11 +188,12 @@ export class WhatsAppConnector implements Connector {
     };
   }
 
-  async sendMessage(target: Target, text: string): Promise<string | undefined> {
-    return this.replyMessage(target, text);
+  async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    return this.replyMessage(target, text, attachments);
   }
 
-  async replyMessage(target: Target, text: string): Promise<string | undefined> {
+  async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     if (!this.sock || this.connectionStatus !== "running") return;
     try {
       const chunks = formatResponse(text);

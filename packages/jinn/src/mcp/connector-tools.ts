@@ -1,6 +1,9 @@
 import { assertBoundCaller, gatewayRequest, JinnMcpToolError, type JinnMcpTool } from "./toolkit.js";
 
 const CONNECTOR_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+/** Mirrors the gateway's OUTBOUND_ATTACHMENT_MAX_FILES — the route is the authority. */
+const MAX_FILES = 20;
+const MAX_PATH_LENGTH = 4096;
 
 function requiredString(args: Record<string, unknown>, name: string, max: number): string {
   const value = args[name];
@@ -14,6 +17,29 @@ function requiredString(args: Record<string, unknown>, name: string, max: number
 function optionalString(args: Record<string, unknown>, name: string, max: number): string | undefined {
   if (args[name] === undefined || args[name] === null) return undefined;
   return requiredString(args, name, max);
+}
+
+/**
+ * Local file paths to attach. Passed through verbatim — the gateway expands,
+ * policy-checks, size-caps and reads them; this surface never touches the disk.
+ */
+function optionalPathList(args: Record<string, unknown>, name: string): string[] | undefined {
+  const value = args[name];
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new JinnMcpToolError(`${name} must be an array of local file paths`);
+  if (value.length === 0) throw new JinnMcpToolError(`${name} must contain at least one local file path`);
+  if (value.length > MAX_FILES) {
+    throw new JinnMcpToolError(`${name} must contain at most ${MAX_FILES} local file paths`);
+  }
+  return value.map((entry) => {
+    if (typeof entry !== "string" || !entry.trim()) {
+      throw new JinnMcpToolError(`${name} must contain only non-empty local file paths`);
+    }
+    if (entry.length > MAX_PATH_LENGTH) {
+      throw new JinnMcpToolError(`${name} entries must be at most ${MAX_PATH_LENGTH} characters`);
+    }
+    return entry.trim();
+  });
 }
 
 function failure(status: number, body: unknown): JinnMcpToolError {
@@ -35,6 +61,10 @@ export function buildConnectorTools(): JinnMcpTool[] {
         channel: { type: "string" },
         text: { type: "string" },
         thread: { type: "string" },
+        // Terse by necessity: the tool manifest is under a hard token budget
+        // (see mcp/__tests__/tool-manifest-budget.test.ts). The gateway reads
+        // and uploads these; connectors that cannot carry files reject the send.
+        files: { type: "array", items: { type: "string" }, description: "Local file paths to attach." },
       },
       required: ["connector", "channel", "text"],
     },
@@ -47,14 +77,15 @@ export function buildConnectorTools(): JinnMcpTool[] {
       const channel = requiredString(args, "channel", 256);
       const text = requiredString(args, "text", 40_000);
       const thread = optionalString(args, "thread", 256);
+      const files = optionalPathList(args, "files");
       const { status, body } = await gatewayRequest(
         ctx,
         "POST",
         `/api/connectors/${encodeURIComponent(connector)}/send`,
-        { channel, text, ...(thread ? { thread } : {}) },
+        { channel, text, ...(thread ? { thread } : {}), ...(files ? { files } : {}) },
       );
       if (status >= 400) throw failure(status, body);
-      return { status: "sent", connector, channel };
+      return { status: "sent", connector, channel, ...(files ? { files: files.length } : {}) };
     },
   }];
 }

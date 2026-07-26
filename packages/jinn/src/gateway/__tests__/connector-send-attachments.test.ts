@@ -42,8 +42,10 @@ fs.truncateSync(hugePath, 50 * 1024 * 1024 + 1);
 
 type Api = typeof import("../api.js");
 type Reg = typeof import("../../sessions/registry.js");
+type Files = typeof import("../files.js");
 let api: Api;
 let reg: Reg;
+let files: Files;
 
 function makeRes() {
   let status = 200;
@@ -162,6 +164,7 @@ async function send(connector: string, body: unknown, headers: Record<string, st
 beforeAll(async () => {
   api = await import("../api.js");
   reg = await import("../../sessions/registry.js");
+  files = await import("../files.js");
   reg.initDb();
 });
 
@@ -217,6 +220,47 @@ describe("POST /api/connectors/:name/send — outbound attachments", () => {
     expect(unauthenticated.status).toBe(403);
 
     expect(slack.sent.length).toBe(before);
+  });
+});
+
+/**
+ * The route-level test above cannot isolate the connector gate, because the
+ * generic API guard already refuses anonymous mutations. These pin the gate
+ * itself — specifically the deliberate divergence from
+ * requireOperatorFileAuthority, which hard-403s `kind: "session"`.
+ */
+describe("requireConnectorFileAuthority", () => {
+  function gate(headers: Record<string, string>) {
+    const cap = makeRes();
+    const req = makeReq("POST", "/api/connectors/slack/send", undefined, headers);
+    const allowed = files.requireConnectorFileAuthority(req, cap.res, ctx);
+    return { allowed, status: cap.status, body: cap.body };
+  }
+
+  it("permits the operator and a capability-bound session, refuses everyone else", () => {
+    const session = reg.createSession({ engine: "codex", source: "web", sourceRef: "authority-probe" });
+
+    expect(gate(operatorHeaders).allowed).toBe(true);
+    expect(gate(toolHeaders(session.id)).allowed).toBe(true);
+
+    const unidentified = gate({ [TOOL_CALL_HEADER]: TOOL_CALL_HEADER_VALUE });
+    expect(unidentified.allowed).toBe(false);
+    expect(unidentified.status).toBe(403);
+
+    const anonymous = gate({});
+    expect(anonymous.allowed).toBe(false);
+    expect(anonymous.status).toBe(403);
+  });
+
+  it("refuses a session id that presents no capability", () => {
+    const session = reg.createSession({ engine: "codex", source: "web", sourceRef: "capability-less" });
+    const refused = gate({
+      [TOOL_CALL_HEADER]: TOOL_CALL_HEADER_VALUE,
+      [CALLER_SESSION_HEADER]: session.id,
+    });
+
+    expect(refused.allowed).toBe(false);
+    expect(refused.status).toBe(403);
   });
 
   it("refuses a secret path for every caller, operator included", async () => {
@@ -281,9 +325,13 @@ describe("POST /api/connectors/:name/send — outbound attachments", () => {
     });
   });
 
-  it("leaves text-only sends unchanged — no authority header required, no attachments passed", async () => {
+  it("leaves text-only sends unchanged — the connector is passed no attachments", async () => {
     const before = slack.sent.length;
-    const posted = await send("slack", { channel: "C123", text: "just text", thread: "1720000000.0003" });
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "just text", thread: "1720000000.0003" },
+      operatorHeaders,
+    );
 
     expect(posted.status).toBe(200);
     expect(posted.body).toEqual({ status: "sent" });

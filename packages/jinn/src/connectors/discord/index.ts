@@ -12,8 +12,10 @@ import type {
   ConnectorCapabilities,
   ConnectorHealth,
   IncomingMessage,
+  OutboundAttachment,
   Target,
 } from "../../shared/types.js";
+import { rejectOutboundAttachments } from "../shared/attachments.js";
 import { logger } from "../../shared/logger.js";
 import { TMP_DIR } from "../../shared/paths.js";
 import { formatResponse, downloadAttachment } from "./format.js";
@@ -125,7 +127,8 @@ export class DiscordConnector implements Connector {
       threading: true,
       messageEdits: true,
       reactions: true,
-      attachments: true,
+      attachmentsIn: true,
+      attachmentsOut: false,
     };
   }
 
@@ -146,7 +149,8 @@ export class DiscordConnector implements Connector {
     };
   }
 
-  async sendMessage(target: Target, text: string): Promise<string | undefined> {
+  async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     try {
       const channel = await this.client.channels.fetch(target.channel);
       if (!channel || !channel.isTextBased()) return;
@@ -162,7 +166,8 @@ export class DiscordConnector implements Connector {
     }
   }
 
-  async replyMessage(target: Target, text: string): Promise<string | undefined> {
+  async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     try {
       const channel = await this.client.channels.fetch(target.thread ?? target.channel);
       if (!channel || !channel.isTextBased()) return;

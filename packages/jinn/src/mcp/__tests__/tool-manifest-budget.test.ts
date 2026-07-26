@@ -7,20 +7,24 @@ import { projectPiToolManifest } from "../../engines/pi-mcp.js";
 // list_work_item_attachments, list_departments) with the same ~zero headroom
 // discipline as before: new tool prose must stay concise rather than growing
 // into this ceiling.
-const MAX_MANIFEST_TOKENS = 4911;
+// REBASED 4911 → 4934 for outbound connector attachments: send_connector_message
+// gained a `files` string-array property. Pi was sitting EXACTLY on the old cap,
+// so this could not be absorbed — and a bare, description-less `files` array
+// still costs 13 tokens, so no wording was cheap enough to fit. The property was
+// cut to the bone (no maxItems, a five-word description) to spend 23 rather than
+// the 54 the first draft cost. NEEDS CTO SIGN-OFF: the alternative was reclaiming
+// 23 tokens by trimming unrelated tools' prose, which was out of scope to decide.
+const MAX_MANIFEST_TOKENS = 4934;
 // Exact gate: js-tiktoken 1.0.21 with its local o200k_base ranks. The provider
 // projection is the OpenAI Responses API function-tool request shape pinned on 2026-07-12.
-// Re-attested for JSL-23, MEASURED from the built manifests (never hand-written):
-// delegate_task gained a `verifyPolicy` property, and the employee-fit instruction
-// it duplicated in two places (top-level description + `employee` property) was
-// collapsed into the top-level description alone. The property is not free — the
-// binding Pi manifest moved 4909 → 4911, spending the 2 tokens of headroom the
-// previous rebase left. Pi now sits EXACTLY on the cap: any further tool prose must
-// pay for itself by removing prose elsewhere.
+// Re-attested for outbound connector attachments, MEASURED from the built manifests
+// (never hand-written): send_connector_message gained the `files` property. Pi again
+// sits EXACTLY on the cap, so the same rule stands — any further tool prose must pay
+// for itself by removing prose elsewhere.
 const ATTESTED = {
-  rpc: { tokens: 4484, sha256: "71d55d8b1f8ccc69c7813ce93d9e92ccd6e31406bba446582084f690cb54d7fa" },
-  pi: { tokens: 4911, sha256: "630565e2a3cbb0cf03591a849dc317b725f7858e7892e9180524d3e83cdcbf3c" },
-  openai: { tokens: 4656, sha256: "b0f7a522204cec808a2ef0556addbce7b712e731b032122ded218c320b6f4dd8" },
+  rpc: { tokens: 4507, sha256: "dd38745675d016eee488abe1e803512ca433634392143bf471ce6680b0cd3adc" },
+  pi: { tokens: 4934, sha256: "dfa3a98482ac62f9b9aff75eca527a8fc8dc6983d7c7178d36e6fa7ae5e13e12" },
+  openai: { tokens: 4679, sha256: "a2b0733c923dbc96e88b9ea53881daafd6adff65e10c83bed832afbcbe8bb92a" },
 } as const;
 
 type TokenizerLoader = () => Promise<[{ Tiktoken: typeof import("js-tiktoken/lite").Tiktoken }, { default: typeof import("js-tiktoken/ranks/o200k_base").default }]>;

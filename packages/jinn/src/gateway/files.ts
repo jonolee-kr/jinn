@@ -11,6 +11,7 @@ import { FILES_DIR, UPLOADS_DIR, JINN_HOME } from "../shared/paths.js";
 import { logger } from "../shared/logger.js";
 import { redactText } from "../shared/redact.js";
 import { insertFile, getFile, getSession, listFiles, deleteFile, setFilePath, insertMessage, hasControlBytes, type FileMeta, type MessageMedia } from "../sessions/registry.js";
+import type { OutboundAttachment } from "../shared/types.js";
 import type { ApiContext } from "./api.js";
 import { CALLER_SESSION_HEADER, TOOL_CALL_HEADER, UNIDENTIFIED_TOOL_CALL_ERROR, verifySessionCapability } from "../mcp/identity.js";
 import { resolveCallerIdentity } from "./session-comm-guards.js";
@@ -102,6 +103,35 @@ function requireOperatorFileAuthority(req: HttpRequest, res: ServerResponse, act
   }
   if (identity.kind === "session") {
     json(res, { error: `${action} is operator-only; capability-bound sessions cannot read, transfer, or delete local gateway files` }, 403);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Authority gate for connector file attachments.
+ *
+ * DELIBERATE DIVERGENCE from requireOperatorFileAuthority: a capability-bound
+ * session IS permitted here. `send_connector_message` is an MCP tool, and every
+ * MCP call resolves to `kind: "session"` — reusing the operator-only gate would
+ * 403 the only caller this feature exists for.
+ *
+ * The exfiltration surface is unchanged: a bound session can already read a
+ * file with its own tools and paste the contents as text through the existing
+ * text-only send, so attaching bytes is better ergonomics on the same channel,
+ * not a new one. assessFileRead still blocks every secret class (.env, private
+ * keys, SSH material, Jinn secrets, auth files) for every caller, operator
+ * included. Only anonymous callers are refused.
+ */
+export function requireConnectorFileAuthority(req: HttpRequest, res: ServerResponse, context: ApiContext): boolean {
+  const identity = resolveCallerIdentity(req.headers, {
+    sessionExists: (sessionId) => !!getSession(sessionId),
+    verifySessionCapability,
+    requireCapability: true,
+    operatorAuthenticated: verifyGatewayAuth(req.headers, context.gatewayAuthToken, context.jinnHome ?? JINN_HOME),
+  });
+  if (identity.kind === "unidentified-tool" || identity.kind === "unauthenticated") {
+    json(res, { error: UNIDENTIFIED_TOOL_CALL_ERROR }, 403);
     return false;
   }
   return true;
@@ -736,6 +766,46 @@ export function readLocalFileForIngestion(requestedPath: string, maxBytes: numbe
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
   }
+}
+
+/** Max files one outbound connector message may carry (matches the delegate cap). */
+export const OUTBOUND_ATTACHMENT_MAX_FILES = 20;
+/** Max bytes per outbound attachment (matches the managed-file transfer cap). */
+export const OUTBOUND_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+
+export type OutboundAttachmentResolution =
+  | { ok: true; attachments: OutboundAttachment[] }
+  | { ok: false; status: 400 | 403 | 404 | 413; error: string };
+
+/**
+ * Turn caller-named local paths into transport-ready bytes.
+ *
+ * This is the ONLY place an outbound connector attachment touches the
+ * filesystem. Every path goes through readLocalFileForIngestion, so the
+ * standing file-read policy (assessFileRead), the per-file size cap and the
+ * symlink-swap proofing all apply — connectors receive bytes, never paths.
+ */
+export function resolveOutboundAttachments(input: unknown): OutboundAttachmentResolution {
+  if (!Array.isArray(input)) {
+    return { ok: false, status: 400, error: "files must be an array of local file paths" };
+  }
+  if (input.length === 0) {
+    return { ok: false, status: 400, error: "files must contain at least one local file path" };
+  }
+  if (input.length > OUTBOUND_ATTACHMENT_MAX_FILES) {
+    return { ok: false, status: 400, error: `files must contain at most ${OUTBOUND_ATTACHMENT_MAX_FILES} local file paths` };
+  }
+  if (input.some((entry) => typeof entry !== "string" || !entry.trim())) {
+    return { ok: false, status: 400, error: "files must contain only non-empty local file paths" };
+  }
+  const attachments: OutboundAttachment[] = [];
+  for (const entry of input as string[]) {
+    const ingested = readLocalFileForIngestion(entry.trim(), OUTBOUND_ATTACHMENT_MAX_BYTES);
+    if (!ingested.ok) return { ok: false, status: ingested.status, error: ingested.error };
+    const filename = sanitizeUploadFilename(path.basename(ingested.realPath));
+    attachments.push({ filename, bytes: ingested.buffer, mime: mimeFromFilename(filename) });
+  }
+  return { ok: true, attachments };
 }
 
 export interface MultipartFileUpload {

@@ -3,8 +3,10 @@ import type {
   ConnectorCapabilities,
   ConnectorHealth,
   IncomingMessage,
+  OutboundAttachment,
   Target,
 } from "../../shared/types.js";
+import { rejectOutboundAttachments } from "../shared/attachments.js";
 import { logger } from "../../shared/logger.js";
 
 export interface RemoteDiscordConfig {
@@ -51,7 +53,9 @@ export class RemoteDiscordConnector implements Connector {
       threading: true,
       messageEdits: true,
       reactions: true,
-      attachments: true,
+      attachmentsIn: true,
+      // The proxy wire format carries text only — no bytes cross it.
+      attachmentsOut: false,
     };
   }
 
@@ -71,11 +75,13 @@ export class RemoteDiscordConnector implements Connector {
     };
   }
 
-  async sendMessage(target: Target, text: string): Promise<string | undefined> {
+  async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     return this.proxyAction("sendMessage", { target, text });
   }
 
-  async replyMessage(target: Target, text: string): Promise<string | undefined> {
+  async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | undefined> {
+    rejectOutboundAttachments(this.name, attachments);
     return this.proxyAction("replyMessage", { target, text });
   }
 
