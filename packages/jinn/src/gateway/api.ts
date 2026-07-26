@@ -2886,6 +2886,15 @@ export async function handleApiRequest(
       });
     }
 
+    // GET /api/operations/graph — read-only Operations dashboard aggregate:
+    // active Todo roots, their recursive session trees, and every unclaimed live
+    // agent. Auth is the generic /api/ gate (auth.ts authRequiredForRequest) —
+    // this route adds no bypass. Logic lives in ./operations-graph.ts.
+    if (method === "GET" && pathname === "/api/operations/graph") {
+      const { loadOperationsGraph } = await import("./operations-graph.js");
+      return json(res, loadOperationsGraph());
+    }
+
     // GET /api/sessions/interrupted — list sessions that can be resumed after a restart
     if (method === "GET" && pathname === "/api/sessions/interrupted") {
       const { getInterruptedSessions } = await import("../sessions/registry.js");
