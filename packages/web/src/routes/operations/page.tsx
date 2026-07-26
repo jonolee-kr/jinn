@@ -70,11 +70,13 @@ export default function OperationsPage() {
   const panelRef = useRef<HTMLElement | null>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
 
-  const selectSession = useCallback((id: string | null) => {
+  // Open-only by type: neither surface can close the panel. Closing is the
+  // Close button, Escape, or the session leaving a refreshed payload.
+  const selectSession = useCallback((id: string) => {
     const active = document.activeElement
     // Re-selecting from inside the panel must not make the panel its own
     // return target; keep the originating node.
-    if (id && active instanceof HTMLElement && !panelRef.current?.contains(active)) {
+    if (active instanceof HTMLElement && !panelRef.current?.contains(active)) {
       returnFocusRef.current = active
     }
     setSelectedId(id)
