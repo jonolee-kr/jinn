@@ -3,13 +3,15 @@ import type { OutboundAttachment } from "../../shared/types.js";
 /**
  * Outbound file uploads for Slack.
  *
- * `files.upload` is deprecated, so this uses the three-step external flow:
- * reserve a slot per file (`files.getUploadURLExternal`), POST the bytes to the
- * returned URL, then share them all in one message
- * (`files.completeUploadExternal`). Requires the `files:write` scope.
+ * The Bolt client already ships `filesUploadV2`, which wraps the whole
+ * three-step external flow (`files.getUploadURLExternal` → POST the bytes →
+ * `files.completeUploadExternal`; `files.upload` is deprecated) and throws on
+ * Slack's HTTP-200-with-`ok:false` failures. So this module only resolves the
+ * channel, shapes the call, and translates errors — it does not re-implement
+ * the protocol. Requires the `files:write` scope.
  *
- * The module takes bytes, never paths — the gateway has already applied the
- * file-read policy and the size caps by the time anything lands here.
+ * It takes bytes, never paths: the gateway has already applied the file-read
+ * policy and the size caps by the time anything lands here.
  */
 
 const SLACK_USER_ID = /^U[A-Z0-9]{6,}$/;
@@ -30,35 +32,22 @@ export interface SlackFileApi {
       response_metadata?: { next_cursor?: string };
     }>;
   };
-  files: {
-    getUploadURLExternal(args: {
-      filename: string;
-      length: number;
-    }): Promise<{ upload_url?: string; file_id?: string }>;
-    completeUploadExternal(args: {
-      files: Array<{ id: string; title: string }>;
-      channel_id: string;
-      initial_comment?: string;
-      thread_ts?: string;
-    }): Promise<unknown>;
-  };
+  filesUploadV2(args: {
+    file_uploads: Array<{ file: Buffer; filename: string; title: string }>;
+    channel_id: string;
+    initial_comment?: string;
+    thread_ts?: string;
+  }): Promise<{ files?: Array<{ files?: Array<{ permalink?: string }> }> }>;
 }
 
-/** Just enough of `fetch` for the byte POST, so the flow is testable offline. */
-export type UploadFetch = (
-  url: string,
-  init: { method: "POST"; body: FormData },
-) => Promise<{ ok: boolean; status: number; statusText: string }>;
-
-const defaultFetch: UploadFetch = (url, init) => fetch(url, init);
-
 /**
- * Turn any target spelling into the channel id `files.completeUploadExternal`
- * needs: `Uxxxx` opens (or reuses) a DM, `Cxxxx`/`Dxxxx`/`Gxxxx` passes
- * through, anything else is looked up by name.
+ * Turn any target spelling into the channel id `filesUploadV2` needs: `Uxxxx`
+ * opens (or reuses) a DM, `Cxxxx`/`Dxxxx`/`Gxxxx` passes through, anything else
+ * is looked up by name.
  */
 export async function resolveSlackChannelId(api: SlackFileApi, target: string): Promise<string> {
-  const cleaned = target.replace(/^[@#]/, "");
+  const cleaned = target.trim().replace(/^[@#]/, "").trim();
+  if (!cleaned) throw new Error("Slack channel target is empty");
   if (SLACK_USER_ID.test(cleaned)) {
     const dm = await api.conversations.open({ users: cleaned });
     const id = dm.channel?.id;
@@ -86,59 +75,73 @@ async function findChannelIdByName(api: SlackFileApi, name: string): Promise<str
 }
 
 /**
- * Upload every attachment and share them in a single message. Throws on any
- * failure — a partially uploaded set is never completed, and the caller is
- * never told a send succeeded when the files did not land.
+ * Upload every attachment and share them in a single message — files that share
+ * a channel, thread and comment are completed together by filesUploadV2.
+ * Returns the permalink Slack reports, for proof the files actually landed.
+ * Throws on any failure, so a caller is never told a send succeeded when the
+ * files did not.
  */
 export async function uploadSlackAttachments(
   api: SlackFileApi,
   channelId: string,
   attachments: readonly OutboundAttachment[],
   options: { comment?: string; threadTs?: string } = {},
-  fetchImpl: UploadFetch = defaultFetch,
-): Promise<void> {
-  const uploaded: Array<{ id: string; title: string }> = [];
-  for (const attachment of attachments) {
-    uploaded.push(await reserveAndPut(api, attachment, fetchImpl));
+): Promise<string | undefined> {
+  // Slack uploads a file PRIVATELY when channel_id is missing rather than
+  // erroring, so a resolution bug would read as a successful send while the
+  // operator receives nothing. Refuse instead.
+  if (!channelId.trim()) {
+    throw new Error(
+      "Refusing to upload to an unresolved Slack channel — an omitted channel_id uploads the file privately instead of failing",
+    );
   }
-  await api.files.completeUploadExternal({
-    files: uploaded,
+  for (const attachment of attachments) {
+    // filesUploadV2's `file` accepts string | Buffer | Stream, and it reads a
+    // STRING from disk itself — which would bypass assessFileRead, the caller
+    // authority check and the size/count caps that exist precisely because
+    // connectors must never touch the filesystem. Assert rather than trust the
+    // type: this has to fail closed even if someone later casts through `any`
+    // or "simplifies" by threading a path here.
+    if (!Buffer.isBuffer(attachment.bytes)) {
+      throw new Error(
+        `Refusing to upload ${attachment.filename}: attachment bytes must be a Buffer, not a path — a string makes the Slack SDK read from disk and bypass the gateway's file-read policy`,
+      );
+    }
+    if (attachment.bytes.length === 0) throw new Error(`Refusing to upload an empty file: ${attachment.filename}`);
+  }
+
+  const result = await api.filesUploadV2({
+    file_uploads: attachments.map((attachment) => ({
+      file: attachment.bytes,
+      filename: attachment.filename,
+      title: attachment.title || attachment.filename,
+    })),
     channel_id: channelId,
     ...(options.comment ? { initial_comment: options.comment } : {}),
     ...(options.threadTs ? { thread_ts: options.threadTs } : {}),
   });
+
+  return result.files?.flatMap((completion) => completion.files ?? []).find((file) => file.permalink)?.permalink;
 }
 
-async function reserveAndPut(
-  api: SlackFileApi,
-  attachment: OutboundAttachment,
-  fetchImpl: UploadFetch,
-): Promise<{ id: string; title: string }> {
-  if (attachment.bytes.length === 0) {
-    throw new Error(`Refusing to upload an empty file: ${attachment.filename}`);
-  }
-  const ticket = await api.files.getUploadURLExternal({
-    filename: attachment.filename,
-    length: attachment.bytes.length,
-  });
-  if (!ticket.upload_url || !ticket.file_id) {
-    throw new Error(`Slack did not return an upload slot for ${attachment.filename}`);
-  }
+/** Slack's terse codes, mapped to something the operator can act on. */
+const SLACK_ERROR_HINTS: Record<string, string> = {
+  not_in_channel: "the bot is not a member of that channel; invite it with /invite",
+  channel_not_found: "the channel id/name is wrong, or the bot cannot see that conversation",
+  missing_scope: "the Slack app is missing a scope",
+  invalid_auth: "the bot token was rejected; check connectors.instances[].botToken",
+};
 
-  const form = new FormData();
-  // Buffer's backing store types as ArrayBufferLike, which is not a BlobPart.
-  // Node Buffers are never SharedArrayBuffer-backed, so re-view the same bytes
-  // rather than copying the whole attachment.
-  const view = new Uint8Array(
-    attachment.bytes.buffer as ArrayBuffer,
-    attachment.bytes.byteOffset,
-    attachment.bytes.byteLength,
-  );
-  form.append("file", new Blob([view]), attachment.filename);
-  const put = await fetchImpl(ticket.upload_url, { method: "POST", body: form });
-  if (!put.ok) {
-    throw new Error(`Upload of ${attachment.filename} failed: ${put.status} ${put.statusText}`);
-  }
-
-  return { id: ticket.file_id, title: attachment.title || attachment.filename };
+/**
+ * Describe a failed Slack call. The Web API answers HTTP 200 with `ok: false`;
+ * the Bolt client turns that into a thrown error carrying the terse code (and
+ * `needed` for scope failures) on `.data`, which a bare `err.message` drops.
+ */
+export function explainSlackError(err: unknown): string {
+  const data = (err as { data?: { error?: string; needed?: string } } | null)?.data;
+  const code = data?.error;
+  if (!code) return err instanceof Error ? err.message : String(err);
+  const needed = data?.needed ? ` (needs scope: ${data.needed})` : "";
+  const hint = SLACK_ERROR_HINTS[code];
+  return hint ? `${code}${needed} — ${hint}` : `${code}${needed}`;
 }

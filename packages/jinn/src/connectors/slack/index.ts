@@ -11,7 +11,7 @@ import type {
 } from "../../shared/types.js";
 import { buildReplyContext, deriveSessionKey, isOldSlackMessage } from "./threads.js";
 import { formatResponse, downloadAttachment } from "./format.js";
-import { resolveSlackChannelId, uploadSlackAttachments, type SlackFileApi } from "./upload.js";
+import { explainSlackError, resolveSlackChannelId, uploadSlackAttachments, type SlackFileApi } from "./upload.js";
 import { TMP_DIR } from "../../shared/paths.js";
 import { logger } from "../../shared/logger.js";
 
@@ -496,8 +496,9 @@ export class SlackConnector implements Connector {
 
   /**
    * The files ride along as the upload's `initial_comment`, so text + files are
-   * one message. `files.completeUploadExternal` returns no message ts, so the
-   * returned id is only ever from trailing text chunks.
+   * one message. The upload reports no message ts, so the returned id is only
+   * ever from trailing text chunks — the permalink is logged instead, as the
+   * evidence that the bytes actually landed.
    */
   private async postWithFiles(
     target: Target,
@@ -506,12 +507,22 @@ export class SlackConnector implements Connector {
     threadTs: string | undefined,
   ): Promise<string | undefined> {
     const api = this.app.client as unknown as SlackFileApi;
-    const channelId = await resolveSlackChannelId(api, target.channel);
     const [comment, ...rest] = chunks;
-    await uploadSlackAttachments(api, channelId, attachments, {
-      ...(comment ? { comment } : {}),
-      ...(threadTs ? { threadTs } : {}),
-    });
+    let channelId: string;
+    let permalink: string | undefined;
+    try {
+      channelId = await resolveSlackChannelId(api, target.channel);
+      permalink = await uploadSlackAttachments(api, channelId, attachments, {
+        ...(comment ? { comment } : {}),
+        ...(threadTs ? { threadTs } : {}),
+      });
+    } catch (err) {
+      // Slack answers 200 with ok:false; explainSlackError recovers the terse
+      // code (and the missing scope) that a bare message would drop.
+      throw new Error(`Slack upload failed: ${explainSlackError(err)}`);
+    }
+    const names = attachments.map((attachment) => attachment.filename).join(", ");
+    logger.info(`[slack] Uploaded ${attachments.length} file(s) to ${channelId}: ${names}${permalink ? ` — ${permalink}` : ""}`);
     // Anything past the first chunk follows as normal messages, so a long body
     // is never silently truncated to fit one initial_comment.
     return this.postChunks(channelId, rest, threadTs);
