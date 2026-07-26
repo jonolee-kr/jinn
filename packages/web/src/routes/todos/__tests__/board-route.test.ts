@@ -7,6 +7,7 @@ import {
   rememberBoardScroll,
   recallBoardScroll,
   clearBoardScrollCache,
+  DEFAULT_BOARD,
   DEFAULT_BOARD_PATH,
 } from "../board/board-route"
 
@@ -22,12 +23,25 @@ describe("parseBoardParam", () => {
     expect(parseBoardParam("customer-success")).toEqual({ kind: "department", slug: "customer-success" })
   })
 
-  it("falls back to My requests for empty or malformed params", () => {
-    expect(parseBoardParam(undefined)).toEqual({ kind: "my" })
-    expect(parseBoardParam("")).toEqual({ kind: "my" })
-    expect(parseBoardParam("   ")).toEqual({ kind: "my" })
-    expect(parseBoardParam("-bad")).toEqual({ kind: "my" })
-    expect(parseBoardParam("has space")).toEqual({ kind: "my" })
+  // The fallback follows the DEFAULT board. "My requests" filters literally on
+  // createdBy=operator and is empty whenever work was authored through Onyx or
+  // an employee session, so a stale or garbage slug landing there would strand
+  // the operator on a permanently-empty board.
+  it("falls back to the default board for empty or malformed params", () => {
+    expect(parseBoardParam(undefined)).toEqual(DEFAULT_BOARD)
+    expect(parseBoardParam("")).toEqual({ kind: "everything" })
+    expect(parseBoardParam("   ")).toEqual({ kind: "everything" })
+    expect(parseBoardParam("-bad")).toEqual({ kind: "everything" })
+    expect(parseBoardParam("has space")).toEqual({ kind: "everything" })
+    expect(parseBoardParam("has/slash")).toEqual({ kind: "everything" })
+  })
+
+  // Deep links and bookmarks predate the default change and must keep working.
+  it("still resolves the my board so existing deep links survive", () => {
+    expect(parseBoardParam("my")).toEqual({ kind: "my" })
+    expect(parseBoardParam("MY")).toEqual({ kind: "my" })
+    expect(parseBoardParam(" my ")).toEqual({ kind: "my" })
+    expect(boardPath({ kind: "my" })).toBe("/todos/b/my")
   })
 
   it("normalizes case", () => {
@@ -42,7 +56,10 @@ describe("boardKey / boardPath / isSameBoard", () => {
     expect(boardKey({ kind: "department", slug: "platform" })).toBe("platform")
     expect(boardPath({ kind: "attention" })).toBe("/todos/b/attention")
     expect(boardPath({ kind: "department", slug: "platform" })).toBe("/todos/b/platform")
-    expect(DEFAULT_BOARD_PATH).toBe("/todos/b/my")
+    expect(DEFAULT_BOARD_PATH).toBe("/todos/b/everything")
+    expect(DEFAULT_BOARD).toEqual({ kind: "everything" })
+    // Derived, so the path and the parser fallback can never drift apart.
+    expect(DEFAULT_BOARD_PATH).toBe(boardPath(DEFAULT_BOARD))
   })
 
   it("round-trips parse ⇄ path", () => {

@@ -27,7 +27,7 @@ function Shell({ start }: { start: string }) {
 
 describe("legacyTodosRedirectTarget", () => {
   it("lands on My requests by default", () => {
-    expect(legacyTodosRedirectTarget("")).toBe("/todos/b/my")
+    expect(legacyTodosRedirectTarget("")).toBe("/todos/b/everything")
   })
   it("maps the needs lens to the Attention board", () => {
     expect(legacyTodosRedirectTarget("?view=needs")).toBe("/todos/b/attention")
@@ -37,13 +37,18 @@ describe("legacyTodosRedirectTarget", () => {
   })
   it("carries filter params through", () => {
     expect(legacyTodosRedirectTarget("?assignee=scout&view=needs")).toBe("/todos/b/attention?assignee=scout")
-    expect(legacyTodosRedirectTarget("?department=platform")).toBe("/todos/b/my?department=platform")
+    expect(legacyTodosRedirectTarget("?department=platform")).toBe("/todos/b/everything?department=platform")
   })
 })
 
 describe("/todos route arrangement", () => {
-  it("redirects /todos to the My requests board", () => {
+  it("redirects /todos to the Everything board (the default landing board)", () => {
     render(<Shell start="/todos" />)
+    expect(screen.getByTestId("board-page").textContent).toBe("everything")
+  })
+
+  it("still serves the my board directly, so old bookmarks keep working", () => {
+    render(<Shell start="/todos/b/my" />)
     expect(screen.getByTestId("board-page").textContent).toBe("my")
   })
 

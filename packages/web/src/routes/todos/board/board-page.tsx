@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useNavigate, useNavigationType, useParams, useSearchParams } from "react-router-dom"
+import { Link, useNavigate, useNavigationType, useParams, useSearchParams } from "react-router-dom"
 import { ListFilter, Plus, Search } from "lucide-react"
 import { PageLayout } from "@/components/page-layout"
 import { ApiError, type WorkItemCompactWire, type WorkItemStatusWire } from "@/lib/api"
@@ -47,6 +47,7 @@ import {
 import { useBoardDrag } from "./use-board-drag"
 import {
   boardKey,
+  boardPath,
   parseBoardParam,
   recallBoardScroll,
   rememberBoardScroll,
@@ -447,6 +448,21 @@ export default function TodoBoardPage() {
   )
   const filterCount = activeFilterCount(filters) + (filters.q ? 1 : 0)
   const filteredEmpty = !data.isLoading && visibleOpenCount === 0 && filterCount > 0
+
+  // "My requests" filters literally on `createdBy: "operator"`, so it is empty
+  // whenever every Todo was authored through Onyx or an employee session —
+  // which is the normal case. A quiet empty board reads as "Todos is broken",
+  // so this board names its own scope and offers the way to Everything.
+  const boardTotal = useMemo(
+    () =>
+      [...PIPELINE_STATUSES, ...EXCEPTION_STATUSES, ...CLOSED_STATUSES].reduce(
+        (sum, status) => sum + (data.columns[status]?.total ?? 0),
+        0,
+      ),
+    [data.columns],
+  )
+  const myBoardEmpty =
+    board.kind === "my" && !data.isLoading && !data.isError && filterCount === 0 && boardTotal === 0
   const clearAllFilters = useCallback(() => {
     const params = new URLSearchParams()
     setSearchParams(params, { replace: false })
@@ -672,6 +688,8 @@ export default function TodoBoardPage() {
               <BoardErrorCard error={data.error} />
             ) : data.isLoading ? (
               <BoardSkeleton />
+            ) : myBoardEmpty ? (
+              <MyBoardEmptyCard />
             ) : filteredEmpty ? (
               <FilteredEmptyCard count={filterCount} onClear={clearAllFilters} />
             ) : (
@@ -707,6 +725,8 @@ export default function TodoBoardPage() {
                   <BoardErrorCard error={data.error} />
                 ) : data.isLoading ? (
                   <GroupSkeleton />
+                ) : myBoardEmpty ? (
+                  <MyBoardEmptyCard />
                 ) : filteredEmpty ? (
                   <FilteredEmptyCard count={filterCount} onClear={clearAllFilters} />
                 ) : (
@@ -902,6 +922,38 @@ function BoardErrorCard({ error }: { error: unknown }) {
         className="max-w-[560px] rounded-[var(--radius-lg)] bg-[var(--fill-quaternary)] p-4 text-[length:var(--text-subheadline)] text-[var(--system-red)]"
       >
         {operatorSafeTodoError(error, "Couldn't load this board")}
+      </div>
+    </div>
+  )
+}
+
+/** My-requests-empty names its own scope and links to the board that has work.
+ *  Without this the default-empty board read as a broken Todos surface. */
+function MyBoardEmptyCard() {
+  return (
+    <div className="flex justify-center px-6 pb-10 pt-14" data-testid="board-my-empty">
+      <div className="flex w-[330px] flex-col items-center rounded-[var(--radius-xl)] bg-[var(--bg-secondary)] p-[36px_24px] text-center shadow-[var(--shadow-card)]">
+        <div
+          className="grid size-16 place-items-center rounded-[22px] bg-[var(--fill-tertiary)] text-[var(--text-tertiary)]"
+          style={{ boxShadow: "var(--inset-shine)" }}
+          aria-hidden
+        >
+          <ListFilter size={24} strokeWidth={2} />
+        </div>
+        <div className="mt-4 text-[20px] font-bold tracking-[-0.41px] text-[var(--text-primary)]">
+          No direct requests yet.
+        </div>
+        <p className="mt-1.5 text-[14px] leading-[1.5] text-[var(--text-tertiary)]">
+          This board shows only Todos you created yourself. Work you delegated through Onyx or an
+          employee session is on Everything.
+        </p>
+        <Link
+          to={boardPath({ kind: "everything" })}
+          data-testid="board-my-empty-everything"
+          className="focus-ring mt-3 rounded-full px-2.5 py-1 text-[13px] font-semibold text-[var(--accent)] outline-none hover:bg-[var(--accent-fill)]"
+        >
+          Go to Everything
+        </Link>
       </div>
     </div>
   )

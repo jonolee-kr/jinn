@@ -14,17 +14,25 @@ export type BoardId =
  *  namespace avoids these words). */
 const RESERVED = new Set(["my", "attention", "everything"])
 
-export const DEFAULT_BOARD_PATH = "/todos/b/my"
+/** The landing board. Jinn work is normally authored through Onyx or an employee
+ *  session rather than by the operator directly, so Everything is the honest
+ *  default — My requests is a real but usually-empty lens (see boardScopeParams:
+ *  it filters on `createdBy: "operator"` literally). */
+export const DEFAULT_BOARD: BoardId = { kind: "everything" }
 
-/** Parse the :board route param. Unknown/empty values fall back to My requests
- *  (the home board) rather than erroring — a stale department link should land
- *  somewhere sane, not on a dead page. */
+export const DEFAULT_BOARD_PATH = boardPath(DEFAULT_BOARD)
+
+/** Parse the :board route param. Unknown/empty/malformed values fall back to the
+ *  DEFAULT board rather than erroring — a stale or garbage slug should land on
+ *  the board that actually shows work, not on a permanently-empty one. `my`
+ *  still resolves, so existing deep links and bookmarks keep working. */
 export function parseBoardParam(param: string | undefined | null): BoardId {
   const value = (param ?? "").trim().toLowerCase()
-  if (!value || value === "my") return { kind: "my" }
+  if (value === "my") return { kind: "my" }
   if (value === "attention") return { kind: "attention" }
   if (value === "everything") return { kind: "everything" }
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(value)) return { kind: "my" }
+  if (!value) return DEFAULT_BOARD
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(value)) return DEFAULT_BOARD
   return { kind: "department", slug: value }
 }
 
