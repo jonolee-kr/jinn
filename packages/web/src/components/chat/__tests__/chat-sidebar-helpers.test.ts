@@ -282,3 +282,45 @@ describe('pickDeleteFallbackId (the ONE post-delete fallback decision)', () => {
     expect(pickDeleteFallbackId([], ['gone'], 'gone')).toBeNull()
   })
 })
+
+describe('isVisibleSource (which session sources reach the sidebar at all)', () => {
+  it('shows slack sessions — their transcripts existed but were filtered out client-side (JSL-22)', () => {
+    expect(isVisibleSource({ id: 's-slack', source: 'slack' })).toBe(true)
+  })
+
+  it('keeps every source that was already visible', () => {
+    expect(isVisibleSource({ id: 's-web', source: 'web' })).toBe(true)
+    expect(isVisibleSource({ id: 's-cron', source: 'cron' })).toBe(true)
+    expect(isVisibleSource({ id: 's-whatsapp', source: 'whatsapp' })).toBe(true)
+    expect(isVisibleSource({ id: 's-discord', source: 'discord' })).toBe(true)
+    // a session with no source recorded is still rendered
+    expect(isVisibleSource({ id: 's-missing' })).toBe(true)
+    expect(isVisibleSource({ id: 's-empty', source: '' })).toBe(true)
+  })
+
+  it('still hides sources the sidebar does not render', () => {
+    // telegram is deliberately out of scope for JSL-22 — this locks that boundary
+    expect(isVisibleSource({ id: 's-telegram', source: 'telegram' })).toBe(false)
+    expect(isVisibleSource({ id: 's-agent', source: 'agent' })).toBe(false)
+  })
+
+  it('retains slack rows when a mixed set is filtered (the loaded list and the server search results run through this same filter)', () => {
+    const results = [
+      { id: 'a', source: 'web' },
+      { id: 'b', source: 'slack' },
+      { id: 'c', source: 'telegram' },
+      { id: 'd', source: 'discord' },
+    ]
+    expect(results.filter(isVisibleSource).map((s) => s.id)).toEqual(['a', 'b', 'd'])
+  })
+})
+
+describe('slack visibility agrees with focus filtering', () => {
+  it('treats a top-level slack conversation as both visible and focused', () => {
+    // The sidebar filters by source BEFORE grouping, so if these two predicates
+    // disagree a slack chat silently vanishes in Focused mode.
+    const slack = { id: 'slack-1', source: 'slack', sourceRef: 'slack:C0A1B2C3' }
+    expect(isVisibleSource(slack)).toBe(true)
+    expect(isFocusedSession(slack)).toBe(true)
+  })
+})

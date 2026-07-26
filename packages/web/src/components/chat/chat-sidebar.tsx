@@ -277,9 +277,13 @@ export function isDirectSession(
   return !!portalSlug && session.employee.toLowerCase() === portalSlug
 }
 
-// Sources the sidebar renders (others, e.g. slack/telegram, are shown elsewhere).
-export function isVisibleSource(s: Pick<Session, "source">): boolean {
-  return s.source === "web" || s.source === "cron" || s.source === "workflow" || s.source === "whatsapp" || s.source === "discord" || !s.source
+/** Sources the sidebar renders. There is no per-connector history page, so a
+ *  source omitted here (e.g. telegram) is not reachable anywhere in the web UI.
+ *  A session carrying no source at all stays visible. */
+const VISIBLE_SOURCES = new Set(["web", "cron", "workflow", "slack", "whatsapp", "discord"])
+
+export function isVisibleSource(s: Session): boolean {
+  return !s.source || VISIBLE_SOURCES.has(s.source)
 }
 
 export function workflowRunPath(sourceRef: string | undefined): string | null {
