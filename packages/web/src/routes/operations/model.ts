@@ -1,0 +1,153 @@
+/**
+ * ENG-1 — the Operations dashboard's wire contract and pure selectors.
+ *
+ * The gateway (`GET /api/operations/graph`) already resolved every parent link
+ * into an acyclic `parentId` (a session id or a root id), so everything here is
+ * plain shaping: a forest for the narrow-screen list, status vocabulary shared
+ * by the canvas and the list, and lookups for the detail panel.
+ */
+
+export type OperationsRootKind = "todo" | "unassigned"
+
+export interface OperationsRootWire {
+  id: string
+  kind: OperationsRootKind
+  title: string
+  status: string | null
+  assignee: string | null
+  department: string | null
+  priority: number | null
+  updatedAt: string | null
+  sessionCount: number
+}
+
+export interface OperationsSessionWire {
+  id: string
+  rootId: string
+  parentId: string
+  parentSessionId: string | null
+  workItemId: string | null
+  title: string | null
+  promptExcerpt: string | null
+  employee: string | null
+  engine: string
+  model: string | null
+  status: string
+  lastActivity: string
+  totalCost: number
+  totalTurns: number
+}
+
+export interface OperationsGraphWire {
+  roots: OperationsRootWire[]
+  sessions: OperationsSessionWire[]
+  nodeCap: number
+  truncated: boolean
+  omitted: number
+}
+
+export interface StatusMeta {
+  label: string
+  color: string
+  pulse?: boolean
+}
+
+/** Session status vocabulary — mirrors the run-inspector chip so a session reads
+ *  the same on the workflow run page and here. */
+export const SESSION_STATUS: Record<string, StatusMeta> = {
+  running: { label: "Running", color: "var(--system-blue)", pulse: true },
+  waiting: { label: "Waiting", color: "var(--system-orange)", pulse: true },
+  idle: { label: "Idle", color: "var(--text-quaternary)" },
+  error: { label: "Error", color: "var(--system-red)" },
+  interrupted: { label: "Interrupted", color: "var(--system-orange)" },
+}
+
+/** Todo status vocabulary for the roots. */
+export const TODO_STATUS: Record<string, StatusMeta> = {
+  assigned: { label: "Assigned", color: "var(--text-tertiary)" },
+  executing: { label: "Executing", color: "var(--system-blue)", pulse: true },
+  in_review: { label: "In review", color: "var(--system-purple)" },
+  blocked: { label: "Blocked", color: "var(--system-red)" },
+  escalated: { label: "Escalated", color: "var(--system-orange)" },
+}
+
+function titleCase(status: string): string {
+  const words = status.replace(/_/g, " ")
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+/** Never throws on an unknown status — a newer gateway must degrade, not crash. */
+export function statusMeta(status: string | null, table: Record<string, StatusMeta>): StatusMeta {
+  if (!status) return { label: "—", color: "var(--text-quaternary)" }
+  return table[status] ?? { label: titleCase(status), color: "var(--text-quaternary)" }
+}
+
+export function sessionStatusMeta(status: string): StatusMeta {
+  return statusMeta(status, SESSION_STATUS)
+}
+
+export function rootStatusMeta(root: OperationsRootWire): StatusMeta {
+  if (root.kind === "unassigned") return { label: "Live", color: "var(--system-blue)", pulse: true }
+  return statusMeta(root.status, TODO_STATUS)
+}
+
+/** A session's display name: its title, else the prompt it was given, else its id. */
+export function sessionLabel(session: OperationsSessionWire): string {
+  return session.title?.trim() || session.promptExcerpt?.trim() || session.id
+}
+
+export interface SessionTreeNode {
+  session: OperationsSessionWire
+  children: SessionTreeNode[]
+}
+
+export interface RootTree {
+  root: OperationsRootWire
+  children: SessionTreeNode[]
+}
+
+/**
+ * Group the flat payload into one tree per root. `parentId` is guaranteed
+ * acyclic by the gateway; a session pointing at an unknown parent still lands
+ * directly under its root rather than vanishing.
+ */
+export function buildRootTrees(graph: OperationsGraphWire): RootTree[] {
+  const nodeById = new Map<string, SessionTreeNode>(
+    graph.sessions.map((session) => [session.id, { session, children: [] }]),
+  )
+  const trees: RootTree[] = graph.roots.map((root) => ({ root, children: [] }))
+  const treeById = new Map(trees.map((tree) => [tree.root.id, tree]))
+
+  for (const session of graph.sessions) {
+    const node = nodeById.get(session.id)!
+    const parent = nodeById.get(session.parentId)
+    if (parent) {
+      parent.children.push(node)
+      continue
+    }
+    const tree = treeById.get(session.parentId) ?? treeById.get(session.rootId)
+    tree?.children.push(node)
+  }
+  return trees
+}
+
+/** Session statuses that mean an agent is working right now. */
+export const LIVE_SESSION_STATUSES: ReadonlySet<string> = new Set(["running", "waiting"])
+
+/** Total live sessions in the payload — the header counter. */
+export function countLiveSessions(graph: OperationsGraphWire): number {
+  return graph.sessions.filter((session) => LIVE_SESSION_STATUSES.has(session.status)).length
+}
+
+export function findSession(
+  graph: OperationsGraphWire,
+  id: string | null,
+): OperationsSessionWire | null {
+  if (!id) return null
+  return graph.sessions.find((session) => session.id === id) ?? null
+}
+
+export function findRoot(graph: OperationsGraphWire, id: string | null): OperationsRootWire | null {
+  if (!id) return null
+  return graph.roots.find((root) => root.id === id) ?? null
+}

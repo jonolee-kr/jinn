@@ -10,6 +10,7 @@ import {
   Settings,
   MoreHorizontal,
   NotebookPen,
+  Radar,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 
@@ -23,6 +24,7 @@ const BASE_NAV_ITEMS: NavItem[] = [
   { href: "/", label: "Chat", icon: MessageSquare },
   { href: "/todos", label: "Todos", icon: ListChecks },
   { href: "/workflow", label: "Workflows", icon: Workflow },
+  { href: "/operations", label: "Operations", icon: Radar },
   { href: "/org", label: "Organization", icon: Users },
   { href: "/cron", label: "Cron", icon: Clock },
   { href: "/limits", label: "Limits", icon: Gauge },

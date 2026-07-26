@@ -7,6 +7,9 @@ export const queryKeys = {
     transcript: (id: string) => ['sessions', id, 'transcript'] as const,
     queue: (id: string) => ['sessions', id, 'queue'] as const,
   },
+  operations: {
+    all: ['operations'] as const,
+  },
   org: {
     all: ['org'] as const,
     employee: (name: string) => ['org', 'employees', name] as const,

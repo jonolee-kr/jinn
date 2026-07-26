@@ -25,6 +25,7 @@ function handleCompanyChanged(
       mergeTodoIntoCaches(qc, value as { id: string; version?: number })
     }
     pending.add('todos')
+    pending.add('operations')
     if (id) pending.add(`todo:${id}`)
   } else if (entity === 'workflow-definition') {
     qc.invalidateQueries({ queryKey: queryKeys.workflows.all })
@@ -76,6 +77,7 @@ export function useQueryInvalidation() {
           // list/linked-Todo caches as a started one.
           pendingRef.current.add('sessions')
           pendingRef.current.add('work-item-sessions')
+          pendingRef.current.add('operations')
           break
         case 'company:changed':
           if (p) handleCompanyChanged(qc, p, pendingRef.current)
@@ -83,6 +85,7 @@ export function useQueryInvalidation() {
         case 'session:updated':
           pendingRef.current.add('sessions')
           pendingRef.current.add('work-item-sessions')
+          pendingRef.current.add('operations')
           if (p?.sessionId) {
             qc.invalidateQueries({ queryKey: queryKeys.sessions.detail(p.sessionId as string) })
           }
@@ -93,6 +96,7 @@ export function useQueryInvalidation() {
           if (p?.sessionId) removeFromSessionsCache(qc, [p.sessionId as string])
           pendingRef.current.add('sessions')
           pendingRef.current.add('work-item-sessions')
+          pendingRef.current.add('operations')
           if (p?.sessionId) {
             qc.invalidateQueries({ queryKey: queryKeys.sessions.detail(p.sessionId as string) })
           }
@@ -123,6 +127,7 @@ export function useQueryInvalidation() {
         case 'session:error':
           pendingRef.current.add('sessions')
           pendingRef.current.add('work-item-sessions')
+          pendingRef.current.add('operations')
           if (p?.sessionId) {
             qc.invalidateQueries({ queryKey: queryKeys.sessions.detail(p.sessionId as string) })
           }
@@ -185,6 +190,9 @@ export function useQueryInvalidation() {
               break
             case 'work-item-sessions':
               qc.invalidateQueries({ queryKey: ['work-item-sessions'] })
+              break
+            case 'operations':
+              qc.invalidateQueries({ queryKey: queryKeys.operations.all })
               break
             case 'cron':
               qc.invalidateQueries({ queryKey: queryKeys.cron.all })

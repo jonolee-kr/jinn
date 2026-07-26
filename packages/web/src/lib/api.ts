@@ -1,4 +1,5 @@
 import { authFetch } from "@/lib/auth"
+import type { OperationsGraphWire } from "@/routes/operations/model"
 import type {
   CreateNoteInput,
   NoteDocumentResponse,
@@ -866,6 +867,8 @@ export const api = {
     get<EngineLimitsResponse>(`/api/engine-limits${engine ? `?engine=${encodeURIComponent(engine)}` : ""}`, init),
   refreshEngineLimits: (engine?: string) =>
     post<EngineLimitsResponse>(`/api/engine-limits/refresh${engine ? `?engine=${encodeURIComponent(engine)}` : ""}`, {}),
+  /** ENG-1 — the Operations dashboard aggregate (active Todos + session trees). */
+  getOperationsGraph: () => get<OperationsGraphWire>("/api/operations/graph"),
   getSessions: () => get<SessionsResponse>("/api/sessions"),
   /** One group's sessions, newest first — used by the sidebar "load more" button. */
   getSessionsForGroup: (group: string, offset: number, limit = 50) =>

@@ -15,6 +15,7 @@ const TaskPage = lazyRoute(() => import('./routes/todos/task-page/task-page'), '
 const NotesPage = lazyRoute(() => import('./routes/notes/page'), 'notes')
 const LogsPage = lazyRoute(() => import('./routes/logs/page'), 'logs')
 const LimitsPage = lazyRoute(() => import('./routes/limits/page'), 'limits')
+const OperationsPage = lazyRoute(() => import('./routes/operations/page'), 'operations')
 const OrgPage = lazyRoute(() => import('./routes/org/page'), 'org')
 const SettingsPage = lazyRoute(() => import('./routes/settings/page'), 'settings')
 const SkillsPage = lazyRoute(() => import('./routes/skills/page'), 'skills')
@@ -97,6 +98,7 @@ const router = createBrowserRouter([
       { path: '/kanban', element: <Navigate to="/todos" replace /> },
       { path: '/logs', element: <LogsPage /> },
       { path: '/limits', element: <LimitsPage /> },
+      { path: '/operations', element: <OperationsPage /> },
       { path: '/org', element: <OrgPage /> },
       { path: '/settings', element: <SettingsPage /> },
       { path: '/skills', element: <SkillsPage /> },
