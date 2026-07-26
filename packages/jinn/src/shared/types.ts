@@ -234,7 +234,23 @@ export interface ConnectorCapabilities {
   threading: boolean;
   messageEdits: boolean;
   reactions: boolean;
-  attachments: boolean;
+  /** Can receive files on inbound messages (download + hand to the session). */
+  attachmentsIn: boolean;
+  /** Can deliver files on outbound messages (upload to the platform). */
+  attachmentsOut: boolean;
+}
+
+/**
+ * A file the gateway has already resolved: path expanded, read policy applied,
+ * caps enforced, bytes in hand. Connectors transport these — they never open a
+ * path themselves, which is what keeps file-read authority in one place.
+ */
+export interface OutboundAttachment {
+  filename: string;
+  bytes: Buffer;
+  /** Display title on platforms that separate it from the filename. */
+  title?: string;
+  mime?: string;
 }
 
 export interface ConnectorHealth {
@@ -252,8 +268,8 @@ export interface Connector {
   getCapabilities(): ConnectorCapabilities;
   getHealth(): ConnectorHealth;
   reconstructTarget(replyContext: ReplyContext): Target;
-  sendMessage(target: Target, text: string): Promise<string | void>;
-  replyMessage(target: Target, text: string): Promise<string | void>;
+  sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | void>;
+  replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]): Promise<string | void>;
   addReaction(target: Target, emoji: string): Promise<void>;
   removeReaction(target: Target, emoji: string): Promise<void>;
   editMessage(target: Target, text: string): Promise<void>;

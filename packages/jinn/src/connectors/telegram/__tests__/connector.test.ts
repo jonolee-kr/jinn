@@ -55,7 +55,8 @@ describe("TelegramConnector", () => {
         threading: false,
         messageEdits: true,
         reactions: false,
-        attachments: true,
+        attachmentsIn: true,
+        attachmentsOut: false,
       });
     });
   });

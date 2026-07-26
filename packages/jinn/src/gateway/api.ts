@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import yaml from "js-yaml";
-import type { ChatBlock, ChatBlockEnvelope, CronJob, DelegatedActivity, Employee, Engine, IncomingMessage, JinnConfig, JsonObject, Session, StreamDelta, Target } from "../shared/types.js";
+import type { ChatBlock, ChatBlockEnvelope, CronJob, DelegatedActivity, Employee, Engine, IncomingMessage, JinnConfig, JsonObject, OutboundAttachment, Session, StreamDelta, Target } from "../shared/types.js";
 import { isInterruptibleEngine, STRUCTURED_MESSAGE_BODY_MAX_CHARS } from "../shared/types.js";
 import { compactEmployeeRole } from "../shared/employee-role.js";
 export { compactEmployeeRole } from "../shared/employee-role.js";
@@ -141,7 +141,7 @@ import { ActivityQueryError, getActivityStory, queryActivityPage } from "../acti
 import type { ActivityKind, ActivityOutcomeState } from "../activity/types.js";
 import QRCode from "qrcode";
 import { WhatsAppConnector } from "../connectors/whatsapp/index.js";
-import { handleFilesRequest, handleSessionAttachment, fileIdsToMedia, rehomeAttachmentsToSession, ensureFilesDir, mimeFromFilename, MultipartUploadError, readLocalFileForIngestion, readMultipartFile, sanitizeUploadFilename } from "./files.js";
+import { handleFilesRequest, handleSessionAttachment, fileIdsToMedia, rehomeAttachmentsToSession, ensureFilesDir, mimeFromFilename, MultipartUploadError, readLocalFileForIngestion, readMultipartFile, requireConnectorFileAuthority, resolveOutboundAttachments, sanitizeUploadFilename } from "./files.js";
 import { readJsonBody, readBodyRaw } from "./http-helpers.js";
 import { resolveMessageAudiences, speechContextApplies } from "./speech-context.js";
 import { isJsonMediaType } from "./media-type.js";
@@ -6001,11 +6001,31 @@ export async function handleApiRequest(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const body = _parsed.body as any;
       if (!body.channel || !body.text) return badRequest(res, "channel and text are required");
-      await connector.sendMessage(
-        { channel: body.channel, thread: body.thread },
-        redactText(String(body.text)),
-      );
-      return json(res, { status: "sent" });
+      // `files` names arbitrary local paths, so the GATEWAY does the reading:
+      // authority, then the transport's own capability, then the standing
+      // file-read policy and the caps. The connector only ever sees bytes.
+      let attachments: OutboundAttachment[] | undefined;
+      if (body.files !== undefined) {
+        if (!requireConnectorFileAuthority(req, res, context)) return;
+        if (!connector.getCapabilities().attachmentsOut) {
+          return badRequest(res, `connector ${params.name} does not support outbound attachments`);
+        }
+        const resolved = resolveOutboundAttachments(body.files);
+        if (!resolved.ok) return json(res, { error: resolved.error }, resolved.status);
+        attachments = resolved.attachments;
+      }
+      try {
+        await connector.sendMessage(
+          { channel: body.channel, thread: body.thread },
+          redactText(String(body.text)),
+          attachments,
+        );
+      } catch (err) {
+        // Never report a send that did not happen — surface the transport error.
+        const detail = err instanceof Error ? err.message : String(err);
+        return json(res, { error: `connector send failed: ${detail}` }, 502);
+      }
+      return json(res, { status: "sent", ...(attachments ? { files: attachments.length } : {}) });
     }
 
     // GET /api/connectors/whatsapp/qr — return current QR code as PNG data URL
