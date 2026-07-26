@@ -456,6 +456,46 @@ describe("/operations Todo root nodes", () => {
     expect(within(liveGroup).queryByRole("button", { name: /Unassigned live/ })).toBeNull()
   })
 
+  it("opens a Todo root AFTER a session was opened and closed", async () => {
+    // ENG-1 regression: root activation used to be reachable only through a
+    // selection-set CHANGE, so it was tested from a clean state and passed.
+    // The failure was a sequence — a prior session interaction first. Only the
+    // list path can be driven end-to-end here; the canvas equivalent is the
+    // wiring test in canvas.test.tsx plus live QA.
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    await userEvent.click(await screen.findByRole("button", { name: /Implement the dashboard/ }))
+    expect(screen.getByRole("complementary", { name: /Session details/ })).toBeTruthy()
+
+    await userEvent.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull())
+
+    await userEvent.click(screen.getByRole("button", { name: /Operations dashboard/ }))
+
+    const panel = await screen.findByRole("complementary", { name: /Todo details/ })
+    expect(panel.textContent).toContain("Operations dashboard")
+    expect(screen.queryByRole("complementary", { name: /Session details/ })).toBeNull()
+  })
+
+  it("survives repeating the open/close cycle on the same root", async () => {
+    // The dead state is "already selected but panel closed". Re-activating the
+    // same node has to work every time, not just the first.
+    getOperationsGraph.mockResolvedValue(GRAPH)
+
+    renderPage()
+
+    const root = await screen.findByRole("button", { name: /Operations dashboard/ })
+
+    for (let i = 0; i < 3; i++) {
+      await userEvent.click(root)
+      await screen.findByRole("complementary", { name: /Todo details/ })
+      await userEvent.keyboard("{Escape}")
+      await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull())
+    }
+  })
+
   it("switches from a session panel to a Todo panel", async () => {
     getOperationsGraph.mockResolvedValue(GRAPH)
 

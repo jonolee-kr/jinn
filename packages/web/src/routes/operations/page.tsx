@@ -94,7 +94,17 @@ export default function OperationsPage() {
     returnFocusRef.current = null
     // The node is still mounted (only the panel unmounted), so this lands the
     // caret back where the user was instead of dumping it on <body>.
-    if (target?.isConnected) target.focus()
+    //
+    // Deferred a frame on purpose. When focus is on a canvas node, xyflow
+    // treats Escape as a selection key and its own handler schedules
+    // `requestAnimationFrame(() => node.blur())` — a synchronous focus here
+    // loses to that blur and the caret lands on <body>. Ours is queued later,
+    // so it runs last and wins.
+    if (!target?.isConnected) return
+    const frame = requestAnimationFrame(() => {
+      if (target.isConnected) target.focus()
+    })
+    return () => cancelAnimationFrame(frame)
   }, [selectedId])
 
   // A selected session that disappears from a refreshed payload must not leave

@@ -42,9 +42,29 @@ export function OperationsCanvas({
     setEdges(layout.edges)
   }, [layout, setNodes, setEdges])
 
-  // Selection is the signal: xyflow drives it from BOTH pointer and keyboard
-  // (Enter/Space on a focused node), so the panel opens either way. Verified in
-  // a real browser on both node kinds.
+  // Activation must not depend on xyflow's selection *transitioning*. A click
+  // on a node xyflow already considers selected emits nothing at all:
+  // `handleNodeClick` no-ops when `node.selected` is true, and
+  // `getSelectionChanges` only emits when the selected set actually differs.
+  // In any state where the store still holds a node as selected while the panel
+  // is closed, that node becomes permanently unopenable via selection alone.
+  //
+  // `onNodeClick` fires on the click event itself, so it is immune to that.
+  // Same shape as the org map (components/org/org-map.tsx).
+  //
+  // xyflow calls onNodeClick for EVERY node, including ones it refuses to
+  // select — so the inert "Unassigned live" root has to be filtered here, or
+  // clicking it would set a selection that opens no panel and closes the one
+  // already open. `selectable` is the same flag the layout already sets.
+  const handleNodeClick = useCallback(
+    (_: React.MouseEvent, node: Node) => {
+      if (node.selectable !== false) onSelect(node.id)
+    },
+    [onSelect],
+  )
+
+  // Keyboard still arrives as a selection change (Enter/Space on a focused
+  // node), so this stays as the keyboard path.
   //
   // OPEN-ONLY. An empty selection must never close the panel. Empty fires
   // routinely — including once on mount — and now that Todo roots are
@@ -74,6 +94,7 @@ export function OperationsCanvas({
       edges={edges}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
+      onNodeClick={handleNodeClick}
       onSelectionChange={handleSelectionChange}
       nodeTypes={operationsNodeTypes}
       connectionLineType={ConnectionLineType.SmoothStep}

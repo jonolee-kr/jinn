@@ -160,3 +160,77 @@ describe("OperationsCanvas selection is open-only", () => {
     expect(selected).toEqual([])
   })
 })
+
+/**
+ * ENG-1 regression — activation must not depend on the selection set CHANGING.
+ *
+ * xyflow only reports a selection when the selected id set differs: its
+ * `handleNodeClick` no-ops when the node is already selected, and
+ * `getSelectionChanges` emits nothing when the set is unchanged. So in any
+ * state where the store still holds a node as selected while the panel is
+ * closed, selection alone can never reopen it. `onNodeClick` fires on the click
+ * event itself and has no such dependency.
+ *
+ * ⚠️ These assert HANDLER WIRING and the state machine — that activation is
+ * history-independent and that the inert root is filtered. They prove nothing
+ * about browser pointer behaviour, which jsdom cannot run (see file header).
+ */
+describe("OperationsCanvas activation is independent of selection history", () => {
+  function renderCanvas() {
+    const selected: string[] = []
+    stubReducedMotion(false)
+    render(<OperationsCanvas graph={GRAPH} selectedId={null} onSelect={(id) => selected.push(id)} />)
+    const props = captured.at(-1)!
+    return {
+      selected,
+      onNodeClick: props.onNodeClick as (e: unknown, node: { id: string; selectable?: boolean }) => void,
+      onSelectionChange: props.onSelectionChange as (p: { nodes: { id: string }[] }) => void,
+    }
+  }
+
+  it("opens the clicked node", () => {
+    const { onNodeClick, selected } = renderCanvas()
+
+    onNodeClick({}, { id: "ENG-1" })
+
+    expect(selected).toEqual(["ENG-1"])
+  })
+
+  it("opens a root after a prior session interaction — the reported sequence", () => {
+    const { onNodeClick, onSelectionChange, selected } = renderCanvas()
+
+    // Session activated, then the panel closed (Escape) — which is what clears
+    // the selection set and left the old selection-only path with nothing to
+    // report on the next activation.
+    onNodeClick({}, { id: "sess-lead" })
+    onSelectionChange({ nodes: [] })
+
+    onNodeClick({}, { id: "ENG-1" })
+
+    expect(selected).toEqual(["sess-lead", "ENG-1"])
+  })
+
+  it("re-opens the SAME node xyflow already holds as selected", () => {
+    const { onNodeClick, onSelectionChange, selected } = renderCanvas()
+
+    onNodeClick({}, { id: "ENG-1" })
+    // xyflow reports it selected, then the panel closes without the store ever
+    // clearing — the state in which a selection-only path is permanently dead.
+    onSelectionChange({ nodes: [{ id: "ENG-1" }] })
+
+    onNodeClick({}, { id: "ENG-1" })
+
+    expect(selected).toEqual(["ENG-1", "ENG-1", "ENG-1"])
+  })
+
+  it("leaves the inert root alone so it cannot close an open panel", () => {
+    const { onNodeClick, selected } = renderCanvas()
+
+    // xyflow calls onNodeClick for every node, including ones it refuses to
+    // select. Without the guard this would set a selection that opens no panel
+    // — closing whichever panel was already open.
+    onNodeClick({}, { id: "operations:unassigned-live", selectable: false })
+
+    expect(selected).toEqual([])
+  })
+})
