@@ -41,6 +41,53 @@ describe("connector MCP tools", () => {
     expect(out).toEqual({ status: "sent", connector: "slack", channel: "C123" });
   });
 
+  it("forwards local file paths verbatim so the gateway does the reading", async () => {
+    let request: { url: URL; init?: RequestInit } | undefined;
+    const fetchFn = (async (input: string | URL, init?: RequestInit) => {
+      request = { url: new URL(typeof input === "string" ? input : input.toString()), init };
+      return { status: 200, text: async () => JSON.stringify({ status: "sent", files: 2 }) } as Response;
+    }) as typeof fetch;
+
+    const out = await tool("send_connector_message").handler(
+      {
+        connector: "slack",
+        channel: "C123",
+        text: "Report attached",
+        files: ["  /tmp/report.pdf  ", "~/shots/ui.png"],
+      },
+      boundCtx(fetchFn),
+    );
+
+    expect(request?.url.pathname).toBe("/api/connectors/slack/send");
+    expect(JSON.parse(String(request?.init?.body))).toEqual({
+      channel: "C123",
+      text: "Report attached",
+      files: ["/tmp/report.pdf", "~/shots/ui.png"],
+    });
+    expect(out).toEqual({ status: "sent", connector: "slack", channel: "C123", files: 2 });
+  });
+
+  it("rejects malformed file lists before touching the gateway", async () => {
+    let called = false;
+    const fetchFn = (async () => {
+      called = true;
+      return { status: 200, text: async () => "{}" } as Response;
+    }) as typeof fetch;
+    const send = (files: unknown) =>
+      tool("send_connector_message").handler(
+        { connector: "slack", channel: "C123", text: "hi", files },
+        boundCtx(fetchFn),
+      );
+
+    await expect(send("/tmp/one.png")).rejects.toThrow("files must be an array of local file paths");
+    await expect(send([])).rejects.toThrow("files must contain at least one local file path");
+    await expect(send(["/tmp/a.png", ""])).rejects.toThrow("files must contain only non-empty local file paths");
+    await expect(send(Array.from({ length: 21 }, (_, i) => `/tmp/f${i}.png`))).rejects.toThrow(
+      "files must contain at most 20 local file paths",
+    );
+    expect(called).toBe(false);
+  });
+
   it("refuses connector sends without a bound caller identity", async () => {
     let called = false;
     const fetchFn = (async () => {
