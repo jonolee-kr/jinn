@@ -30,8 +30,7 @@ export function OperationsCanvas({
 }: {
   graph: OperationsGraphWire
   selectedId: string | null
-  /** Open-only: the canvas can never close the panel. */
-  onSelect: (id: string) => void
+  onSelect: (id: string | null) => void
 }) {
   const layout = useMemo(() => buildOperationsLayout(graph, selectedId), [graph, selectedId])
   const [nodes, setNodes, onNodesChange] = useNodesState(layout.nodes)
@@ -42,27 +41,11 @@ export function OperationsCanvas({
     setEdges(layout.edges)
   }, [layout, setNodes, setEdges])
 
-  // POINTER: `onNodeClick`, exactly as the org map does it (org-map.tsx:38-43).
-  // That is the path proven to work in a real browser. Driving the panel off
-  // selection instead did NOT survive the pane's live d3-zoom pointer layer —
-  // and jsdom cannot catch that, because d3-zoom crashes there so a synthetic
-  // click reaches the node unimpeded. Do not swap this back to selection.
-  const handleNodeClick = useCallback(
-    (_: React.MouseEvent, node: Node) => onSelect(node.id),
-    [onSelect],
-  )
-
-  // KEYBOARD: xyflow turns Enter/Space on a focused node into a selection
-  // change, never a click, so this is still needed for the keyboard path.
-  // It only ever OPENS: an empty selection must never close the panel. Empty
-  // fires routinely (including once on mount), and closing on it is what made
-  // the panel appear-then-vanish. Closing is the Close button, Escape, or the
-  // session leaving a refreshed payload — nothing else.
+  // Selection (not click) is the signal: xyflow drives it from BOTH pointer and
+  // keyboard (Enter/Space on a focused node), so the detail panel opens either
+  // way. Roots are non-selectable, so `nodes` only ever holds session nodes.
   const handleSelectionChange = useCallback(
-    ({ nodes: selected }: { nodes: Node[] }) => {
-      const id = selected[0]?.id
-      if (id) onSelect(id)
-    },
+    ({ nodes: selected }: { nodes: Node[] }) => onSelect(selected[0]?.id ?? null),
     [onSelect],
   )
 
@@ -80,7 +63,6 @@ export function OperationsCanvas({
       edges={edges}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
-      onNodeClick={handleNodeClick}
       onSelectionChange={handleSelectionChange}
       nodeTypes={operationsNodeTypes}
       connectionLineType={ConnectionLineType.SmoothStep}
