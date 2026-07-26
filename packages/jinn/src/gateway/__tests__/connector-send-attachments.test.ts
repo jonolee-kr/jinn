@@ -88,6 +88,8 @@ function makeReq(method: string, urlPath: string, body?: unknown, headers: Recor
 }
 
 interface RecordedSend {
+  /** Which transport verb the route chose — a named thread must not use sendMessage. */
+  method: "sendMessage" | "replyMessage";
   target: Target;
   text: string;
   attachments?: readonly OutboundAttachment[];
@@ -112,11 +114,12 @@ function makeConnector(name: string, attachmentsOut: boolean, onSend?: () => nev
     reconstructTarget: () => ({ channel: "" }),
     async sendMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]) {
       if (onSend) onSend();
-      sent.push({ target, text, attachments });
+      sent.push({ method: "sendMessage", target, text, attachments });
       return "1720000000.0001";
     },
     async replyMessage(target: Target, text: string, attachments?: readonly OutboundAttachment[]) {
-      sent.push({ target, text, attachments });
+      if (onSend) onSend();
+      sent.push({ method: "replyMessage", target, text, attachments });
       return "1720000000.0002";
     },
     async addReaction() {},
@@ -181,6 +184,7 @@ describe("POST /api/connectors/:name/send — outbound attachments", () => {
     expect(posted.body).toEqual({ status: "sent", files: 2 });
 
     const call = slack.sent[before];
+    expect(call.method).toBe("sendMessage");
     expect(call.target).toEqual({ channel: "C123", thread: undefined });
     expect(call.text).toBe("Report attached");
     expect(call.attachments).toEqual([
@@ -325,7 +329,7 @@ describe("requireConnectorFileAuthority", () => {
     });
   });
 
-  it("leaves text-only sends unchanged — the connector is passed no attachments", async () => {
+  it("passes a text-only send no attachments, and routes a named thread through replyMessage", async () => {
     const before = slack.sent.length;
     const posted = await send(
       "slack",
@@ -336,9 +340,23 @@ describe("requireConnectorFileAuthority", () => {
     expect(posted.status).toBe(200);
     expect(posted.body).toEqual({ status: "sent" });
     expect(slack.sent[before]).toEqual({
+      method: "replyMessage",
       target: { channel: "C123", thread: "1720000000.0003" },
       text: "just text",
       attachments: undefined,
     });
+  });
+
+  it("routes an attachment send with a thread through replyMessage, not the channel root", async () => {
+    const before = slack.sent.length;
+    const posted = await send(
+      "slack",
+      { channel: "C123", text: "for the thread", thread: "1720000000.0004", files: [reportPath] },
+      operatorHeaders,
+    );
+
+    expect(posted.status).toBe(200);
+    expect(slack.sent[before].method).toBe("replyMessage");
+    expect(slack.sent[before].target).toEqual({ channel: "C123", thread: "1720000000.0004" });
   });
 });
