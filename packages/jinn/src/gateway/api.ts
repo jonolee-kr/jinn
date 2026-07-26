@@ -1925,6 +1925,16 @@ function canReviewWorkItemDone(session: Session, item: WorkItem, linked: Session
   // verifier reviews from an unlinked session. Last among the branches so it is
   // purely additive: every session that authorized before still does.
   //
+  // Identity that wide needs an identity-wide self-review guard: the ban above is
+  // exactly ONE session deep, and reassignment does not unlink prior executors
+  // (assignWorkItem rewrites assignee/department/status only), so a producer could
+  // otherwise close its own work from a second, unlinked session. So the guard is
+  // employee-level PRODUCER identity, checked against both the assignee and the
+  // employees behind linked execution sessions — the same notion of ownership
+  // resolveApprovalRouteTarget already uses (assignee, else a linked employee).
+  // The assignee half still matters on its own: an assignee that has not yet
+  // opened a session has no linked row to catch.
+  //
   // Deliberately a DIFFERENT surface from approval routing:
   // resolveApprovalRouteTarget ignores verifyPolicy and routes approvals up the
   // org hierarchy. Done-authorization and approval routing stay distinct.
@@ -1932,6 +1942,9 @@ function canReviewWorkItemDone(session: Session, item: WorkItem, linked: Session
   if (namedVerifier && session.employee === namedVerifier) {
     if (item.assignee === namedVerifier) {
       return { ok: false, error: `employee "${namedVerifier}" is both the assignee and the verifyPolicy verifier of Todo ${item.id} and cannot verify its own work (self-review ban); reassign the Todo or name a different verifier` };
+    }
+    if (linked.some((s) => s.employee === namedVerifier)) {
+      return { ok: false, error: `employee "${namedVerifier}" executed Todo ${item.id} in a session linked to it and cannot also verify it (self-review ban) — producer identity is employee-level, so reviewing from a different, unlinked session does not clear it; name a different verifier or use the human review surface` };
     }
     return { ok: true };
   }

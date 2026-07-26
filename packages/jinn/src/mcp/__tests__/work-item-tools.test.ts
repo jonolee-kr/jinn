@@ -739,6 +739,61 @@ describe("work-item tools — integration against the real API + store", () => {
     }
   });
 
+  // JSL-23 (n) — the assignee field is not where production is recorded. A named
+  // verifier who executed the Todo as a CO-EXECUTOR, on a Todo assigned to someone
+  // else from the start, must still be refused: the session ban is one session wide,
+  // so the producer only has to open a second, unlinked session to slip past it.
+  it("refuses a named verifier whose own employee is a linked executor of the Todo", async () => {
+    const producing = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-coexec", title: "vp coexec", employee: "platform-manager" });
+    const fresh = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-coexec-2", title: "vp coexec 2", employee: "platform-manager" });
+    const item = store.createWorkItem({
+      title: "Verifier co-executed it",
+      status: "in_review",
+      source: "delegation",
+      assignee: "platform-dev",
+      verifyPolicy: { mode: "verify", verifier: { employee: "platform-manager" } },
+    });
+    store.linkSession(item.id, producing.id);
+
+    // The assignee guard cannot be what refuses this — the assignee is someone else.
+    expect(store.getWorkItem(item.id)?.assignee).toBe("platform-dev");
+    await expect(tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(fresh.id))).rejects.toThrow(
+      /"platform-manager" executed Todo .* in a session linked to it and cannot also verify it.*producer identity is employee-level/s,
+    );
+    expect(store.getWorkItem(item.id)?.status).toBe("in_review");
+  });
+
+  // JSL-23 (o) — the same bypass reached through reassignment. assignWorkItem
+  // rewrites assignee/department/status and does NOT unlink prior executors, so
+  // after a legitimate reassignment the producer's linked session survives while
+  // item.assignee no longer names them. Reassignment goes through the real
+  // assignment path so the test proves that survival rather than assuming it.
+  it("refuses a named verifier who produced the Todo before it was reassigned away", async () => {
+    const root = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-reassign-root", title: "vp reassign root", employee: "coo" });
+    const producing = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-producer", title: "vp producer", employee: "platform-manager" });
+    const fresh = registry.createSession({ engine: "codex", source: "web", sourceRef: "vp-producer-2", title: "vp producer 2", employee: "platform-manager" });
+    const item = store.createWorkItem({
+      title: "Produced, then reassigned",
+      status: "in_review",
+      source: "delegation",
+      assignee: "platform-manager",
+      verifyPolicy: { mode: "verify", verifier: { employee: "platform-manager" } },
+    });
+    store.linkSession(item.id, producing.id);
+
+    const reassigned = (await tool("assign_work_item").handler({ id: item.id, assignee: "platform-dev" }, ctxFor(root.id))) as {
+      workItem: { assignee: string; status: string };
+    };
+    expect(reassigned.workItem).toMatchObject({ assignee: "platform-dev", status: "in_review" });
+    // The producing session survives the reassignment — that is the whole hazard.
+    expect(registry.getSession(producing.id)?.workItemId).toBe(item.id);
+
+    await expect(tool("update_work_item").handler({ id: item.id, status: "done" }, ctxFor(fresh.id))).rejects.toThrow(
+      /"platform-manager" executed Todo .* in a session linked to it and cannot also verify it.*producer identity is employee-level/s,
+    );
+    expect(store.getWorkItem(item.id)?.status).toBe("in_review");
+  });
+
   it("enforces Todo status ownership and forbids backlog to done through an agent caller", async () => {
     const owner = registry.createSession({ engine: "codex", source: "web", sourceRef: "owner", title: "owner", employee: "platform-dev" });
     const other = registry.createSession({ engine: "codex", source: "web", sourceRef: "other", title: "other", employee: "other-dev" });
