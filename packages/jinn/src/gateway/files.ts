@@ -772,6 +772,12 @@ export function readLocalFileForIngestion(requestedPath: string, maxBytes: numbe
 export const OUTBOUND_ATTACHMENT_MAX_FILES = 20;
 /** Max bytes per outbound attachment (matches the managed-file transfer cap). */
 export const OUTBOUND_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+/**
+ * Max bytes ONE request may carry in total. Without this the per-file cap
+ * multiplies by the file cap — 20 x 50 MB of buffers retained at once, and
+ * concurrent requests multiply again. A single maximum file still fits.
+ */
+export const OUTBOUND_ATTACHMENT_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
 export type OutboundAttachmentResolution =
   | { ok: true; attachments: OutboundAttachment[] }
@@ -784,6 +790,8 @@ export type OutboundAttachmentResolution =
  * filesystem. Every path goes through readLocalFileForIngestion, so the
  * standing file-read policy (assessFileRead), the per-file size cap and the
  * symlink-swap proofing all apply — connectors receive bytes, never paths.
+ * The per-request byte budget is enforced here, since only this loop can see
+ * the running total.
  */
 export function resolveOutboundAttachments(input: unknown): OutboundAttachmentResolution {
   if (!Array.isArray(input)) {
@@ -799,9 +807,25 @@ export function resolveOutboundAttachments(input: unknown): OutboundAttachmentRe
     return { ok: false, status: 400, error: "files must contain only non-empty local file paths" };
   }
   const attachments: OutboundAttachment[] = [];
+  let consumed = 0;
   for (const entry of input as string[]) {
-    const ingested = readLocalFileForIngestion(entry.trim(), OUTBOUND_ATTACHMENT_MAX_BYTES);
-    if (!ingested.ok) return { ok: false, status: ingested.status, error: ingested.error };
+    // Cap each read by what is LEFT of the request budget, not by the per-file
+    // limit alone. The size check happens on the fstat before any bytes are
+    // allocated, so peak memory stays bounded by the total instead of reading
+    // twenty individually-legal files and only noticing the sum afterwards.
+    const remaining = OUTBOUND_ATTACHMENT_MAX_TOTAL_BYTES - consumed;
+    const ingested = readLocalFileForIngestion(entry.trim(), Math.min(OUTBOUND_ATTACHMENT_MAX_BYTES, remaining));
+    if (!ingested.ok) {
+      // A 413 raised under a shrunk budget is a TOTAL violation, not a per-file
+      // one — reporting the per-file limit is unactionable for a caller whose
+      // every file is under it, because nothing tells them what to drop.
+      if (ingested.status === 413 && remaining < OUTBOUND_ATTACHMENT_MAX_BYTES) {
+        const totalMb = Math.floor(OUTBOUND_ATTACHMENT_MAX_TOTAL_BYTES / 1024 / 1024);
+        return { ok: false, status: 413, error: `attachments exceed the ${totalMb} MB total limit for one request` };
+      }
+      return { ok: false, status: ingested.status, error: ingested.error };
+    }
+    consumed += ingested.buffer.length;
     const filename = sanitizeUploadFilename(path.basename(ingested.realPath));
     attachments.push({ filename, bytes: ingested.buffer, mime: mimeFromFilename(filename) });
   }
