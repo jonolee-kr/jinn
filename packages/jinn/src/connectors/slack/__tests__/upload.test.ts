@@ -89,6 +89,13 @@ describe("resolveSlackChannelId", () => {
       'Slack channel "secret-ops" not found (or the bot cannot see it)',
     );
   });
+
+  it("refuses an empty target before spending an API call", async () => {
+    const { api, calls } = makeApi();
+    await expect(resolveSlackChannelId(api, "")).rejects.toThrow("Slack channel target is empty");
+    await expect(resolveSlackChannelId(api, "  #  ")).rejects.toThrow("Slack channel target is empty");
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("uploadSlackAttachments", () => {
@@ -156,6 +163,50 @@ describe("uploadSlackAttachments", () => {
     await expect(
       uploadSlackAttachments(api, "C0ENGINEERING", [{ filename: "empty.txt", bytes: Buffer.alloc(0) }], {}),
     ).rejects.toThrow("Refusing to upload an empty file: empty.txt");
+    expect(calls).toEqual([]);
+  });
+
+  /**
+   * filesUploadV2's `file` accepts string | Buffer | Stream, and a STRING is
+   * read from disk by the SDK itself — which would bypass assessFileRead, the
+   * authority check and the size caps entirely. The guard must fail closed even
+   * when a future refactor casts a path through `any`, so these drive it with
+   * exactly that shape rather than trusting the type system.
+   */
+  it("refuses a path string in place of bytes — the SDK would read it from disk", async () => {
+    const { api, calls } = makeApi();
+    const smuggled = { filename: "passwd", bytes: "/etc/passwd" } as unknown as OutboundAttachment;
+
+    await expect(uploadSlackAttachments(api, "C0ENGINEERING", [smuggled], {})).rejects.toThrow(
+      "Refusing to upload passwd: attachment bytes must be a Buffer, not a path — a string makes the Slack SDK read from disk and bypass the gateway's file-read policy",
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses any non-Buffer body, including one smuggled alongside a valid file", async () => {
+    const { api, calls } = makeApi();
+    const stream = { filename: "piped.bin", bytes: { pipe: () => {} } } as unknown as OutboundAttachment;
+
+    await expect(uploadSlackAttachments(api, "C0ENGINEERING", [REPORT, stream], {})).rejects.toThrow(
+      "Refusing to upload piped.bin: attachment bytes must be a Buffer",
+    );
+    expect(calls).toEqual([]);
+  });
+
+  /**
+   * Omitting channel_id makes Slack upload the file PRIVATELY instead of
+   * erroring, so a resolution bug would read as success while the operator
+   * receives nothing.
+   */
+  it("refuses an unresolved channel rather than uploading the file privately", async () => {
+    const { api, calls } = makeApi();
+
+    await expect(uploadSlackAttachments(api, "", [REPORT], {})).rejects.toThrow(
+      "Refusing to upload to an unresolved Slack channel — an omitted channel_id uploads the file privately instead of failing",
+    );
+    await expect(uploadSlackAttachments(api, "   ", [REPORT], {})).rejects.toThrow(
+      "Refusing to upload to an unresolved Slack channel",
+    );
     expect(calls).toEqual([]);
   });
 });
