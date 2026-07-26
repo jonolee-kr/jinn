@@ -28,7 +28,6 @@ function session(
     parentSessionId: null,
     workItemId: "TODO-1",
     title: `Session ${id}`,
-    promptExcerpt: null,
     employee: "forge",
     engine: "claude",
     model: "claude-opus-5",

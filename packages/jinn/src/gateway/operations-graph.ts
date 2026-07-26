@@ -13,6 +13,13 @@
  * The node payload is an explicit allowlist projection of `Session` — never a
  * spread — so transcripts, transport metadata and engine session ids cannot
  * leak into a read-only dashboard.
+ *
+ * DATA MINIMIZATION: this route aggregates MANY sessions into one bulk payload,
+ * which is a materially wider exposure surface than fetching a single session
+ * from `/api/sessions`. A field ships here only if the node contract needs it —
+ * identity, state, attribution, or the attach action. `promptExcerpt` failed
+ * that test and was removed: it is redundant content, and the operator reaches
+ * the real thing through "Open in Chat". `title` stays as bounded identity.
  */
 
 import type { Session } from "../shared/types.js";
@@ -67,8 +74,9 @@ export interface OperationsSessionNode {
   /** The raw link, kept so the UI can show the true lineage. */
   parentSessionId: string | null;
   workItemId: string | null;
+  /** Bounded node identity. Deliberately the ONLY prompt-derived field here —
+   *  without it the graph degrades to a wall of UUIDs. */
   title: string | null;
-  promptExcerpt: string | null;
   employee: string | null;
   engine: string;
   model: string | null;
@@ -106,7 +114,6 @@ function toSessionNode(session: Session, rootId: string, parentId: string): Oper
     parentSessionId: session.parentSessionId ?? null,
     workItemId: session.workItemId ?? null,
     title: session.title ?? null,
-    promptExcerpt: session.promptExcerpt ?? null,
     employee: session.employee ?? null,
     engine: session.engine,
     model: session.model ?? null,

@@ -7,6 +7,7 @@ import {
   rootStatusMeta,
   sessionLabel,
   sessionStatusMeta,
+  shortSessionId,
   type OperationsGraphWire,
   type OperationsRootWire,
   type OperationsSessionWire,
@@ -38,7 +39,6 @@ function session(
     parentSessionId: null,
     workItemId: "TODO-1",
     title: `Session ${id}`,
-    promptExcerpt: null,
     employee: "forge",
     engine: "claude",
     model: "claude-opus-5",
@@ -142,10 +142,35 @@ describe("status vocabulary", () => {
 })
 
 describe("labels and lookups", () => {
-  it("prefers the title, then the prompt excerpt, then the id", () => {
-    expect(sessionLabel(session("s1"))).toBe("Session s1")
-    expect(sessionLabel(session("s1", { title: "  ", promptExcerpt: "Fix the bug" }))).toBe("Fix the bug")
-    expect(sessionLabel(session("s1", { title: null, promptExcerpt: null }))).toBe("s1")
+  it("uses the title as the session's display name", () => {
+    expect(sessionLabel(session("s1", { title: "Implement the dashboard" }))).toBe(
+      "Implement the dashboard",
+    )
+  })
+
+  // The payload carries no promptExcerpt (data minimization), so an untitled
+  // session must still read as something a person can scan — never a raw
+  // 36-char UUID on a canvas node or in the detail header.
+  it("falls back to a short-form label for an untitled session, never a raw UUID", () => {
+    const uuid = "82d503da-d1f4-4ebb-ac4b-479054af0598"
+
+    expect(sessionLabel(session(uuid, { title: null }))).toBe("Session 82d503da")
+    expect(sessionLabel(session(uuid, { title: "   " }))).toBe("Session 82d503da")
+    expect(sessionLabel(session(uuid, { title: null }))).not.toContain(uuid)
+  })
+
+  it("keeps untitled labels distinguishable between sessions", () => {
+    const first = sessionLabel(session("82d503da-d1f4-4ebb-ac4b-479054af0598", { title: null }))
+    const second = sessionLabel(session("c17c4a7f-e6e3-4b9c-971f-e3d183ad7875", { title: null }))
+
+    expect(first).not.toBe(second)
+  })
+
+  it("shortens any id shape without throwing", () => {
+    expect(shortSessionId("82d503da-d1f4-4ebb")).toBe("82d503da")
+    expect(shortSessionId("abcdefghijkl")).toBe("abcdefgh")
+    expect(shortSessionId("short")).toBe("short")
+    expect(shortSessionId("")).toBe("")
   })
 
   it("counts only running and waiting sessions as live", () => {

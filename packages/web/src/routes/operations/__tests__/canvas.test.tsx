@@ -50,7 +50,6 @@ const GRAPH: OperationsGraphWire = {
     parentSessionId: null,
     workItemId: "ENG-1",
     title: "Implement the dashboard",
-    promptExcerpt: null,
     employee: "forge",
     engine: "claude",
     model: "claude-opus-5",

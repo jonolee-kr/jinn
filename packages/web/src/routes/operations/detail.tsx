@@ -75,12 +75,9 @@ export function OperationsDetail({
         </button>
       </header>
 
-      {session.promptExcerpt && (
-        <p className="rounded-[var(--radius-md)] bg-[var(--fill-quaternary)] p-[var(--space-3)] text-[length:var(--text-caption1)] leading-relaxed text-[var(--text-secondary)]">
-          {session.promptExcerpt}
-        </p>
-      )}
-
+      {/* No prompt content here by design — the Operations payload is minimized
+          (see operations-graph.ts). "Open in Chat" below is how the operator
+          reaches what was actually said. */}
       <dl className="flex flex-col gap-[var(--space-2)]">
         <Field label="Session" value={session.id} />
         <Field label="Engine" value={session.engine} />

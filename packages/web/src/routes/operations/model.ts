@@ -28,7 +28,6 @@ export interface OperationsSessionWire {
   parentSessionId: string | null
   workItemId: string | null
   title: string | null
-  promptExcerpt: string | null
   employee: string | null
   engine: string
   model: string | null
@@ -91,9 +90,25 @@ export function rootStatusMeta(root: OperationsRootWire): StatusMeta {
   return statusMeta(root.status, TODO_STATUS)
 }
 
-/** A session's display name: its title, else the prompt it was given, else its id. */
+/**
+ * Short, scannable id fragment — the first UUID segment. Enough to tell two
+ * untitled sessions apart without printing 36 characters on a node.
+ */
+export function shortSessionId(id: string): string {
+  return id.split("-")[0]?.slice(0, 8) || id
+}
+
+/**
+ * A session's display name.
+ *
+ * `title` is the identity every other surface in the app uses. When a session
+ * has none, fall back to a short-form label rather than a raw UUID — the
+ * employee and engine are already rendered adjacent on every surface (node
+ * caption, list sub-line, detail header), so folding them in here would repeat
+ * rather than inform.
+ */
 export function sessionLabel(session: OperationsSessionWire): string {
-  return session.title?.trim() || session.promptExcerpt?.trim() || session.id
+  return session.title?.trim() || `Session ${shortSessionId(session.id)}`
 }
 
 export interface SessionTreeNode {

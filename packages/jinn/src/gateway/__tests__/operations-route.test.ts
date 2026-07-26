@@ -206,17 +206,18 @@ describe("GET /api/operations/graph", () => {
     expect(adopted[0].status).toBe("running");
   });
 
-  // What this proves: every emitted session node carries EXACTLY the allowlisted
-  // dashboard keys and nothing else. Because the key set is asserted exhaustively
-  // against a row that really does hold a transcript, an engine session id,
-  // transport metadata and a last-error string, no such field can be present.
+  // A SHAPE LOCK, not a claim about vibes. The key set below is the entire
+  // minimized session-node contract, enumerated. Adding any field to the payload
+  // fails this test, which is the point: bulk aggregation of many sessions is a
+  // wider exposure surface than one-session reads, so every field must be a
+  // deliberate decision — needed for identity, state, attribution, or the attach
+  // action. `promptExcerpt` was removed under exactly that test; `title` stays as
+  // bounded node identity.
   //
-  // What it deliberately does NOT claim: that the payload is free of sensitive
-  // *content*. `promptExcerpt` is emitted by design — `/api/sessions` already
-  // serves the whole session, promptExcerpt included, to this same authenticated
-  // audience, so Operations adds no exposure. Prompt redaction, if wanted, is a
-  // cross-endpoint decision, not something this route can assert alone.
-  it("emits an exact allowlist of dashboard keys — no transcript, transport or engine internals", async () => {
+  // The fixture row really does hold a transcript, an engine session id,
+  // transport metadata and a last-error string, so the exclusion is a property
+  // of the projection rather than of an empty fixture.
+  it("locks the session node to the exact minimized key set", async () => {
     const { body } = await request("/api/operations/graph");
 
     expect(Object.keys(body).sort()).toEqual(["nodeCap", "omitted", "roots", "sessions", "truncated"]);
@@ -232,7 +233,6 @@ describe("GET /api/operations/graph", () => {
       "model",
       "parentId",
       "parentSessionId",
-      "promptExcerpt",
       "rootId",
       "status",
       "title",
