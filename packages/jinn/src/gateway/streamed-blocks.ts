@@ -45,6 +45,13 @@ export function completedStreamedBlockIds(args: {
     // Deliberately `endsWith` over `includes`: narration that merely CONTAINS a
     // short result ("Done. Checking the tests…" against "Done.") is genuine and
     // must survive. Judged on shape alone, so it holds for unmarked junk too.
+    //
+    // ACCEPTED TRADE: a very short `exactResult` can match genuine narration by
+    // coincidence — a final "OK" against a narration row ending "… OK". The row
+    // dropped is an INTERIM one and the real final row still persists, so the
+    // worst case loses a narration prefix, never a message. Weighed against
+    // leaking stream-only text into a durable transcript, that is the cheaper
+    // failure — and `includes` would make the same coincidence far likelier.
     const plainInterimProse =
       (message.role === undefined || message.role === "assistant")
       && !message.blocks?.length
