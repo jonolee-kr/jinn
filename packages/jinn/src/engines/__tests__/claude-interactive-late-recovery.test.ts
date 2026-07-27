@@ -46,6 +46,24 @@ describe("InteractiveClaudeEngine — late-recovery supersede", () => {
     expect(recovered).toEqual([]);
   });
 
+  it("sanitizes the late Stop text, and abandons recovery when only a suggestion remains", () => {
+    const recovered: string[] = [];
+    engine.armLateRecovery("jinn-1", { prompt: "x", cwd: "/tmp", onLateRecovery: (i) => recovered.push(i.result) });
+    registry.deliver("jinn-1", {
+      hook_event_name: "Stop",
+      last_assistant_message: "<suggestion>ask about the notifiers</suggestion>Late answer.",
+    });
+    expect(recovered).toEqual(["Late answer."]);
+
+    const only: string[] = [];
+    engine.armLateRecovery("jinn-2", { prompt: "x", cwd: "/tmp", onLateRecovery: (i) => only.push(i.result) });
+    registry.deliver("jinn-2", {
+      hook_event_name: "Stop",
+      last_assistant_message: "<suggestion>Ask Forge to re-arm the notifier.</suggestion>",
+    });
+    expect(only).toEqual([]);
+  });
+
   it("re-arming replaces the previous listener — only the second callback fires", () => {
     const first: string[] = [];
     const second: string[] = [];

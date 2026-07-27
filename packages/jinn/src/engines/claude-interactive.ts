@@ -175,6 +175,33 @@ export function stripReasoningBlocks(text: string): string {
     .trim();
 }
 
+/** A complete `<suggestion …>` opener, and its closer. */
+const SUGGESTION_OPEN_RE = /<\s*suggestion\b[^>]*>/i;
+const SUGGESTION_CLOSE_RE = /<\s*\/\s*suggestion\s*>/i;
+
+/**
+ * `<suggestion>…</suggestion>` is engine meta-output: the model's guess at the
+ * NEXT USER TURN. Nothing in Jinn produces or consumes it, so it flows into the
+ * stored transcript as ordinary `role: "assistant"` text — where the next agent
+ * to read the session acts on it as a genuine operator instruction. Excise the
+ * span rather than dropping the message: the block commonly arrives fused, with
+ * no separator, to the front of a real reply, and dropping that loses real work.
+ *
+ * An UNTERMINATED block fails CLOSED — an opener with no closer strips to end of
+ * string. Losing a trailing fragment beats leaking a fabricated instruction.
+ */
+export function stripSuggestionBlocks(text: string): string {
+  return text
+    .replace(new RegExp(`${SUGGESTION_OPEN_RE.source}[\\s\\S]*?${SUGGESTION_CLOSE_RE.source}`, "gi"), "")
+    .replace(new RegExp(`${SUGGESTION_OPEN_RE.source}[\\s\\S]*$`, "i"), "")
+    .trim();
+}
+
+/** Every assistant text Jinn persists goes through here. */
+export function sanitizeAssistantText(text: string): string {
+  return stripSuggestionBlocks(stripReasoningBlocks(text));
+}
+
 /** Cost for ONE turn. `afterMs` (the turn's start) scopes the cumulative
  *  transcript to this turn — see sumTranscriptUsage. */
 function computeInteractiveCost(transcriptPath: string, model?: string, afterMs?: number): { cost: number; turns: number } | null {
@@ -297,18 +324,97 @@ export function sseEventToDeltas(e: SseDataEvent): StreamDelta[] {
  *  and drop the whole message when it matches. */
 const COMPACTION_OPENER = "<analysis>";
 
+/** True while `s` (a run starting at a `<`) could still grow into a suggestion
+ *  opener: still spelling the tag name, or spelled it with attributes pending. */
+function couldOpenSuggestion(s: string): boolean {
+  const rest = s.toLowerCase().replace(/^<\s*/, "");
+  if (!rest) return true;
+  return "suggestion".startsWith(rest) || (rest.startsWith("suggestion") && !s.includes(">"));
+}
+
+/** Streaming counterpart of stripSuggestionBlocks: excises `<suggestion>` spans
+ *  from a live text stream. Text whose tail could still become an opener is held
+ *  back, because the opener routinely arrives split across deltas. */
+class SuggestionStreamFilter {
+  private carry = "";
+  private inside = false;
+
+  reset(): void {
+    this.carry = "";
+    this.inside = false;
+  }
+
+  /** The part of `text` (plus anything previously held) that is safe to forward. */
+  accept(text: string): string {
+    this.carry += text;
+    let out = "";
+    for (;;) {
+      if (this.inside) {
+        const close = SUGGESTION_CLOSE_RE.exec(this.carry);
+        if (!close) {
+          // Dropping everything anyway — keep only a trailing unclosed tag, which
+          // may be the front half of the closer.
+          const at = this.carry.lastIndexOf("<");
+          this.carry = at >= 0 && !this.carry.includes(">", at) ? this.carry.slice(at) : "";
+          return out;
+        }
+        this.carry = this.carry.slice(close.index + close[0].length);
+        this.inside = false;
+        continue;
+      }
+      const open = SUGGESTION_OPEN_RE.exec(this.carry);
+      if (open) {
+        out += this.carry.slice(0, open.index);
+        this.carry = this.carry.slice(open.index + open[0].length);
+        this.inside = true;
+        continue;
+      }
+      const at = this.carry.lastIndexOf("<");
+      if (at >= 0 && couldOpenSuggestion(this.carry.slice(at))) {
+        out += this.carry.slice(0, at);
+        this.carry = this.carry.slice(at);
+      } else {
+        out += this.carry;
+        this.carry = "";
+      }
+      return out;
+    }
+  }
+
+  /** A non-text delta (a tool call) ended the text run. A tag cannot straddle a
+   *  content-block boundary, so anything held as an ambiguous prefix was never one
+   *  — release it in place. Text inside an open block stays dropped. */
+  flushPending(): string {
+    if (this.inside) return "";
+    const rest = this.carry;
+    this.carry = "";
+    return rest;
+  }
+
+  /** Message finished. An open block failed to close — drop it (fail closed,
+   *  matching stripSuggestionBlocks); anything else still held was never a tag. */
+  end(): string {
+    const rest = this.inside ? "" : this.carry;
+    this.reset();
+    return rest;
+  }
+}
+
 /** Per-message gate: buffers the opening text of an assistant message just long
- *  enough to tell a real reply from a compaction summary. Exported for tests. */
+ *  enough to tell a real reply from a compaction summary, and excises any
+ *  `<suggestion>` span from what it forwards. Exported for tests. */
 export class CompactionStreamGate {
   private held: StreamDelta[] = [];
   private opening = "";
   private verdict: "undecided" | "pass" | "drop" = "undecided";
+  private suggestions = new SuggestionStreamFilter();
 
   /** A new assistant message started — decide again from scratch. */
   reset(): void {
     this.held = [];
     this.opening = "";
     this.verdict = "undecided";
+    this.suggestions.reset();
   }
 
   /** Deltas safe to forward now. Text is briefly held while the opener is undecided. */
@@ -332,13 +438,33 @@ export class CompactionStreamGate {
       this.verdict = "pass";
       out.push(...this.flush());
     }
-    return out;
+    return this.excise(out);
   }
 
   /** Message finished — release anything still held (messages shorter than the opener). */
   end(): StreamDelta[] {
-    const out = this.verdict === "drop" ? [] : this.flush();
+    const out = this.excise(this.verdict === "drop" ? [] : this.flush());
+    const tail = this.suggestions.end();
+    if (tail) out.push({ type: "text", content: tail });
     this.reset();
+    return out;
+  }
+
+  /** Second stage: remove `<suggestion>` spans from the text this gate forwards.
+   *  A text delta emptied by the filter is not forwarded at all, so a message
+   *  that is nothing but a suggestion streams as no text. */
+  private excise(deltas: StreamDelta[]): StreamDelta[] {
+    const out: StreamDelta[] = [];
+    for (const d of deltas) {
+      if (d.type !== "text") {
+        const pending = this.suggestions.flushPending();
+        if (pending) out.push({ type: "text", content: pending });
+        out.push(d);
+        continue;
+      }
+      const kept = this.suggestions.accept(String(d.content ?? ""));
+      if (kept) out.push({ ...d, content: kept });
+    }
     return out;
   }
 
@@ -445,7 +571,7 @@ export class TurnResolver {
     // Native local commands (/usage, /limits, …) produce no new assistant
     // message; the Stop hook's last_assistant_message is the prior turn's stale
     // text. Settling with it would persist a duplicate chat echo — settle empty.
-    const text = this.opts.native ? "" : stripReasoningBlocks(String(this.stopPayload.last_assistant_message ?? ""));
+    const text = this.opts.native ? "" : sanitizeAssistantText(String(this.stopPayload.last_assistant_message ?? ""));
     this.settle({ sessionId: sid, result: text, error: undefined, numTurns: 1 });
   }
 
@@ -467,7 +593,7 @@ export class TurnResolver {
 
   completeRecovered(text: string, sessionId?: string): void {
     if (sessionId && !this.claudeSessionId) this.claudeSessionId = sessionId;
-    this.settle({ sessionId: this.claudeSessionId ?? this.opts.fallbackSessionId ?? "", result: stripReasoningBlocks(text), numTurns: 1 });
+    this.settle({ sessionId: this.claudeSessionId ?? this.opts.fallbackSessionId ?? "", result: sanitizeAssistantText(text), numTurns: 1 });
   }
 
   /** Proof of life (SSE delta / tool hook) while a StopFailure is pending —
@@ -970,9 +1096,12 @@ export class InteractiveClaudeEngine implements InterruptibleEngine, PtyViewEngi
       const sid = resolver.sessionId ?? opts.resumeSessionId ?? result.sessionId;
       const recoveryPath = sid ? findTranscriptForSession(sid) : undefined;
       const recovered = recoveryPath ? lastAssistantTextFromTranscript(recoveryPath, turnStartedAt) : undefined;
-      if (recovered) {
-        logger.info(`Recovered ${recovered.length} chars of lost turn text for session ${jinnSessionId} from transcript (Stop hook missing)`);
-        result.result = stripReasoningBlocks(recovered);
+      // Sanitize BEFORE deciding there is anything to recover: a turn whose only
+      // transcript text was a `<suggestion>` block has no assistant answer to backfill.
+      const safeRecovered = recovered ? sanitizeAssistantText(recovered) : "";
+      if (safeRecovered) {
+        logger.info(`Recovered ${safeRecovered.length} chars of lost turn text for session ${jinnSessionId} from transcript (Stop hook missing)`);
+        result.result = safeRecovered;
       }
     }
     // Map a StopFailure rate-limit into result.rateLimit so manager.ts's
@@ -1322,7 +1451,7 @@ export class InteractiveClaudeEngine implements InterruptibleEngine, PtyViewEngi
       const text = String(h.last_assistant_message ?? "");
       const sid = typeof h.session_id === "string" ? h.session_id : "";
       this.cancelLateRecovery(jinnSessionId);
-      const safeText = stripReasoningBlocks(text);
+      const safeText = sanitizeAssistantText(text);
       if (safeText.trim()) {
         logger.info(`InteractiveClaudeEngine: late Stop superseded failed turn for ${jinnSessionId}`);
         opts.onLateRecovery?.({ result: safeText, sessionId: sid });
