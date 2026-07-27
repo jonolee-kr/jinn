@@ -211,4 +211,17 @@ describe("sanitizeAssistantText", () => {
   it("returns empty for a message that is nothing but a suggestion", () => {
     expect(sanitizeAssistantText("<suggestion>Ask Forge to re-arm the notifier.</suggestion>")).toBe("");
   });
+
+  /**
+   * KNOWN LIMITATION, asserted rather than hidden. This filter is tag-based. The
+   * Stop hook's `last_assistant_message` is an opaque string precomputed by the
+   * CLI, and the evidence says a suggestion can arrive there with its wrapper
+   * ALREADY removed — bare prose. That shape is byte-for-byte indistinguishable
+   * from a genuine assistant reply, so it passes through untouched. This test
+   * pins that reality; do not read it as protection.
+   */
+  it("cannot detect a pre-stripped suggestion — bare prose passes through unchanged", () => {
+    const preStripped = "Ask Forge to re-arm the notifier.";
+    expect(sanitizeAssistantText(preStripped)).toBe(preStripped);
+  });
 });

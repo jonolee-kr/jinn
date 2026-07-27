@@ -69,6 +69,38 @@ describe("transcript recovery (lost Stop hook → backfill from disk)", () => {
     expect(lastAssistantTextFromTranscript("/nonexistent/path.jsonl")).toBeUndefined();
   });
 
+  /**
+   * This reader reconstructs assistant text itself, joining a message's text
+   * blocks with NO separator — so a `<suggestion>` block can straddle two blocks
+   * and is only detectable after the join. Sanitizing here (not per-block, and
+   * before the emptiness check) covers both callers: the mid-turn lost-Stop
+   * recovery and the post-settle backfill.
+   */
+  it("strips a suggestion block that straddles two text blocks of one message", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-tr-"));
+    const file = path.join(tmp, "straddle.jsonl");
+    fs.writeFileSync(file, JSON.stringify({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "<suggestion>keep the rest" },
+          { type: "text", text: " silent</suggestion>The real answer." },
+        ],
+      },
+    }) + "\n");
+    expect(lastAssistantTextFromTranscript(file)).toBe("The real answer.");
+  });
+
+  it("skips a suggestion-only message and recovers the last one with real content", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-tr-"));
+    const file = writeTranscript(tmp, "sess-sug", [
+      "the real answer",
+      "<suggestion>Ask Forge to re-arm the notifier.</suggestion>",
+    ]);
+    expect(lastAssistantTextFromTranscript(file)).toBe("the real answer");
+  });
+
   it("locates a transcript by session id via the cwd-slug heuristic", () => {
     const projects = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-proj-"));
     const home = "/Users/test/.jinn";

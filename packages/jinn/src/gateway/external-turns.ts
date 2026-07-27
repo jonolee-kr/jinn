@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { logger } from "../shared/logger.js";
 import { getSession, getMessages, insertMessage, updateMessageContent, updateSession, initDb, type SessionMessage } from "../sessions/registry.js";
-import { findTranscriptForSession, stripSuggestionBlocks } from "../engines/claude-interactive.js";
+import { findTranscriptForSession, sanitizeAssistantText } from "../engines/claude-interactive.js";
 import type { HookPayload } from "./hook-registry.js";
 
 /**
@@ -100,10 +100,12 @@ export function transcriptEntryText(obj: any): { role: "user" | "assistant"; con
   // `<suggestion>` is the model guessing the next USER turn, not assistant speech
   // — persisted as an assistant row, the next agent to read the session acts on it
   // as a real operator instruction. Excise (it often arrives fused to a genuine
-  // reply) and drop the entry when nothing else is left. run()'s completion path
-  // sanitizes the same text, so leaving it here would also desync the
-  // prefix-compatibility reconciliation below into duplicate rows.
-  if (obj.type === "assistant") content = stripSuggestionBlocks(content);
+  // reply) and drop the entry when nothing else is left. Sanitize AFTER the join
+  // above, never per-block: the blocks concatenate with no separator, so a block
+  // can straddle two of them. User text is left alone — that is operator input.
+  // run()'s completion path sanitizes the same text, so skipping it here would
+  // also desync the prefix-compatibility reconciliation below into duplicate rows.
+  if (obj.type === "assistant") content = sanitizeAssistantText(content);
   if (!content.trim()) return null;
   if (isControlText(content)) return null;
   return { role: obj.type, content: content.trim() };
@@ -293,7 +295,7 @@ export function syncExternalTurn(
     // Transcript missing/unreadable. Better than dropping the turn: persist the
     // assistant text straight from the hook payload (no user prompt available)
     // and advance the anchor to now so a redelivered Stop can't duplicate it.
-    const hookText = stripSuggestionBlocks(String(payload?.last_assistant_message ?? ""));
+    const hookText = sanitizeAssistantText(String(payload?.last_assistant_message ?? ""));
     if (!hookText) return 0;
     // Anchor can't dedup this path (no transcript timestamps) — guard against a
     // redelivered Stop by comparing against the newest persisted message.

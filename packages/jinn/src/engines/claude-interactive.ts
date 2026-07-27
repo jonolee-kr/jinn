@@ -162,8 +162,13 @@ export function lastAssistantTextFromTranscript(transcriptPath: string, afterMs?
     }
     const content = msg?.message?.content;
     if (!Array.isArray(content)) continue;
-    const text = content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join("");
-    if (text.trim()) last = text;
+    // Sanitize AFTER the join, never per-block: this reconstruction concatenates
+    // the text blocks with no separator, so a `<suggestion>` block can straddle
+    // two of them and is only matchable once they are one string. Doing it before
+    // the emptiness check also means a suggestion-only message is skipped, and
+    // recovery falls back to the last message that carried real content.
+    const text = sanitizeAssistantText(content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join(""));
+    if (text) last = text;
   }
   return last;
 }
@@ -197,7 +202,17 @@ export function stripSuggestionBlocks(text: string): string {
     .trim();
 }
 
-/** Every assistant text Jinn persists goes through here. */
+/**
+ * Every assistant text Jinn persists goes through here — the one implementation,
+ * imported by the gateway's transcript sync rather than copied.
+ *
+ * LIMITATION: this is tag-based, and that is not a complete defence. Text that
+ * jinn reconstructs itself from raw JSONL keeps its markup, so a block is
+ * matchable there. But the Stop hook's `last_assistant_message` is an opaque
+ * string precomputed by the CLI, and a suggestion can reach it with the wrapper
+ * ALREADY removed — bare prose, indistinguishable from a genuine reply. Nothing
+ * here can catch that shape; see the test that pins the behaviour.
+ */
 export function sanitizeAssistantText(text: string): string {
   return stripSuggestionBlocks(stripReasoningBlocks(text));
 }
@@ -1096,12 +1111,11 @@ export class InteractiveClaudeEngine implements InterruptibleEngine, PtyViewEngi
       const sid = resolver.sessionId ?? opts.resumeSessionId ?? result.sessionId;
       const recoveryPath = sid ? findTranscriptForSession(sid) : undefined;
       const recovered = recoveryPath ? lastAssistantTextFromTranscript(recoveryPath, turnStartedAt) : undefined;
-      // Sanitize BEFORE deciding there is anything to recover: a turn whose only
-      // transcript text was a `<suggestion>` block has no assistant answer to backfill.
-      const safeRecovered = recovered ? sanitizeAssistantText(recovered) : "";
-      if (safeRecovered) {
-        logger.info(`Recovered ${safeRecovered.length} chars of lost turn text for session ${jinnSessionId} from transcript (Stop hook missing)`);
-        result.result = safeRecovered;
+      // Already sanitized and non-empty by lastAssistantTextFromTranscript — a
+      // turn whose only transcript text was a suggestion recovers nothing.
+      if (recovered) {
+        logger.info(`Recovered ${recovered.length} chars of lost turn text for session ${jinnSessionId} from transcript (Stop hook missing)`);
+        result.result = recovered;
       }
     }
     // Map a StopFailure rate-limit into result.rateLimit so manager.ts's

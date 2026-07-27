@@ -134,6 +134,27 @@ describe("readTranscriptTail", () => {
       ["assistant", "the real answer"],
     ]);
   });
+
+  /** The text blocks join with NO separator, so a block can straddle two of them
+   *  — matchable only after the join. This is jinn's own reconstruction, which
+   *  keeps markup verbatim, so the wrapper is genuinely present here. */
+  it("strips a suggestion straddling two text blocks of one assistant entry", () => {
+    const file = path.join(tmp, `straddle-${++seq}.jsonl`);
+    fs.writeFileSync(file, JSON.stringify({
+      type: "assistant",
+      timestamp: iso(5_000),
+      isSidechain: false,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "<suggestion>keep the rest" },
+          { type: "text", text: " silent</suggestion>the real answer" },
+        ],
+      },
+    }) + "\n");
+    const tail = ext.readTranscriptTail(file, Date.now() - 30_000);
+    expect(tail!.map((e) => [e.role, e.content])).toEqual([["assistant", "the real answer"]]);
+  });
 });
 
 describe("syncExternalTurn", () => {
