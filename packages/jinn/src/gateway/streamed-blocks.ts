@@ -1,6 +1,5 @@
 import { logger } from "../shared/logger.js";
 import type { EngineResult } from "../shared/types.js";
-import { updatePartialMessage } from "../sessions/registry.js";
 
 export interface StreamedBlockForPersistence {
   id?: string;
@@ -103,17 +102,50 @@ const MIN_TRANSCRIPT_MATCH_CHARS = 24;
 
 export interface InterimRowRepair {
   id: string;
-  /** Repaired text: a byte-exact tail of the row's original content. */
+  /** What the row WOULD become: a byte-exact tail of its original content.
+   *  Nothing writes this today — the comparator is observe-only. It is computed
+   *  and asserted so the enforcing deploy acts on reviewed behaviour, NOT left
+   *  over by accident. See {@link observePreservedInterimRows}. */
   content: string;
+  /** The exact bytes that would be stripped off the front. This is the evidence
+   *  that decides whether a repair was right, so it is carried in full; the
+   *  LOGGED copy is capped separately. */
+  strippedPrefix: string;
+  /** Always the full length, even when the logged prefix is truncated. */
   strippedChars: number;
+}
+
+/**
+ * Why a preserved prose row was left alone. Kept as distinct reasons rather than
+ * one "declined" bucket: this is where a false positive shows up first, and a
+ * merged bucket would read as success. The last two only became reachable with
+ * monotonic alignment.
+ */
+export type InterimRowDeclineReason =
+  /** Alignment ran out — no message left that an earlier row had not consumed.
+   *  The partial-flush case: the row's own message has not been written yet. */
+  | "no-candidate-message"
+  /** Candidates existed; none shared any opening with the row at all. */
+  | "zero-match"
+  /** A real overlap, but under MIN_TRANSCRIPT_MATCH_CHARS — too short to trust. */
+  | "below-threshold"
+  /** More than one message qualified. Content cannot say which one it came from. */
+  | "ambiguous";
+
+export interface InterimRowDecline {
+  id: string;
+  reason: InterimRowDeclineReason;
+  /** Longest overlap seen anywhere in the row's window, in characters. */
+  bestMatchChars: number;
+  /** How many messages cleared the threshold. Only above 1 for "ambiguous". */
+  qualifyingMessages: number;
 }
 
 export interface InterimRowRepairReport {
   repairs: InterimRowRepair[];
-  /** Preserved prose rows deliberately left alone because nothing in the
-   *  transcript matched, or the match was too short to trust. Reported so the
-   *  caller can log a possible residual leak instead of hiding it. */
-  unmatchedIds: string[];
+  /** Preserved prose rows deliberately left alone, with the reason. Reported so
+   *  a possible residual leak is visible instead of hidden. */
+  declined: InterimRowDecline[];
 }
 
 /** Separator for the overlap search below: a control character that cannot
@@ -178,11 +210,11 @@ export function repairInterimRowsFromTranscript(args: {
   // A message shorter than the threshold can never produce a usable match, so a
   // turn with none at all has nothing to compare against.
   if (!texts.some((text) => text.length >= MIN_TRANSCRIPT_MATCH_CHARS)) {
-    return { repairs: [], unmatchedIds: [] };
+    return { repairs: [], declined: [] };
   }
 
   const exactResult = args.result?.trim() ?? "";
-  const report: InterimRowRepairReport = { repairs: [], unmatchedIds: [] };
+  const report: InterimRowRepairReport = { repairs: [], declined: [] };
   // Monotonic alignment. Streamed prose rows and transcript assistant messages
   // are both in turn order, so each row may only look at messages an earlier row
   // has not already consumed. That is what removes the wrong-message class: when
@@ -204,10 +236,14 @@ export function repairInterimRowsFromTranscript(args: {
 
     const comparable = message.content.trimEnd();
     const matches: Array<{ index: number; length: number }> = [];
+    let candidates = 0;
+    let bestMatchChars = 0;
     for (let index = cursor; index < texts.length; index++) {
       const text = texts[index];
       if (text.length < MIN_TRANSCRIPT_MATCH_CHARS) continue;
+      candidates++;
       const length = longestSuffixPrefixOverlap(comparable, text);
+      bestMatchChars = Math.max(bestMatchChars, length);
       if (length >= MIN_TRANSCRIPT_MATCH_CHARS) matches.push({ index, length });
     }
     // Exactly one candidate or nothing happens. Zero means the row's message is
@@ -217,49 +253,86 @@ export function repairInterimRowsFromTranscript(args: {
     // behaviour, cutting real content is unrecoverable.
     const match = matches.length === 1 ? matches[0] : undefined;
     if (!match) {
-      report.unmatchedIds.push(message.id);
+      const reason: InterimRowDeclineReason = matches.length > 1 ? "ambiguous"
+        : candidates === 0 ? "no-candidate-message"
+        : bestMatchChars > 0 ? "below-threshold"
+        : "zero-match";
+      report.declined.push({ id: message.id, reason, bestMatchChars, qualifyingMessages: matches.length });
       continue;
     }
     cursor = match.index + 1;
     const strippedChars = comparable.length - match.length;
     if (strippedChars === 0) continue; // whole row is real — leave it byte-identical
-    report.repairs.push({ id: message.id, content: message.content.slice(strippedChars), strippedChars });
+    report.repairs.push({
+      id: message.id,
+      content: message.content.slice(strippedChars),
+      strippedPrefix: message.content.slice(0, strippedChars),
+      strippedChars,
+    });
   }
   return report;
 }
 
 /**
- * Apply the comparator at turn settle. Runs BEFORE `settlePartialMessages` —
- * `updatePartialMessage` only touches rows that are still `partial = 1`, and a
- * settled row is no longer one.
- *
- * Never silent: a repair and a refusal are both logged, so a residual leak shows
- * up in the log instead of being invisible. A turn from an engine that writes no
- * transcript reports nothing at all and costs a single empty check.
+ * Cap on the stripped text reproduced in the log. A false positive is
+ * identifiable from its opening, and log files are less protected than the
+ * session DB — dumping multi-KB row content into one turns a diagnostic into a
+ * leak surface. The full length is always reported alongside, so a truncated
+ * line is still auditable.
  */
-export function repairPreservedInterimRows(
+const LOGGED_PREFIX_MAX_CHARS = 200;
+
+/** Quoted and escaped, so leading/trailing whitespace in a proposed cut is
+ *  visible rather than invisible — whitespace is exactly where a bad cut hides. */
+function loggablePrefix(prefix: string): string {
+  const shown = JSON.stringify(prefix.slice(0, LOGGED_PREFIX_MAX_CHARS));
+  return prefix.length > LOGGED_PREFIX_MAX_CHARS ? `${shown} …(truncated)` : shown;
+}
+
+/**
+ * OBSERVE-ONLY. Computes what the comparator WOULD strip and logs it. It does
+ * not write to any row, and there is deliberately no code path here that can.
+ *
+ * This is not a disabled feature and not an oversight. Repairing a row rewrites
+ * stored bytes, and a code rollback does not put bytes back — so the first
+ * deploy observes and a human reads the evidence. The absence of the write is
+ * structural on purpose: no flag, no env var, no `if (enforce)`, because a
+ * runtime switch is something an unattributed instruction could flip. Turning
+ * the mutation on means adding the call back in a separate, separately-reviewed
+ * deploy. `InterimRowRepair.content` is the text that deploy will write, which
+ * is why it is computed and asserted now rather than left for later.
+ *
+ * When the write does return it must go BEFORE `settlePartialMessages`:
+ * `updatePartialMessage` only touches rows that are still `partial = 1`, and a
+ * settled row is no longer one. The call site is already positioned for that.
+ *
+ * Never silent: proposed repairs AND every category of refusal are logged, so a
+ * residual leak shows up in the log rather than being invisible. A turn from an
+ * engine that writes no transcript logs nothing and costs one empty check.
+ */
+export function observePreservedInterimRows(
   sessionId: string,
   result: Pick<EngineResult, "result" | "transcriptAssistantTexts">,
   streamedBlocks: StreamedBlockForPersistence[],
   preservedMessageIds: ReadonlySet<string>,
 ): void {
-  const { repairs, unmatchedIds } = repairInterimRowsFromTranscript({
+  const { repairs, declined } = repairInterimRowsFromTranscript({
     result: result.result,
     streamedBlocks,
     preservedMessageIds,
     transcriptAssistantTexts: result.transcriptAssistantTexts,
   });
-  for (const repair of repairs) updatePartialMessage(repair.id, repair.content);
-  if (repairs.length > 0) {
+  for (const repair of repairs) {
     logger.info(
-      `Session ${sessionId}: stripped stream-only text from ${repairs.length} interim row(s) `
-      + `(${repairs.map((r) => r.strippedChars).join(", ")} chars) using the turn transcript`,
+      `[interim-observe] session=${sessionId} row=${repair.id} would-strip=${repair.strippedChars}ch `
+      + `prefix=${loggablePrefix(repair.strippedPrefix)} (observe-only — row left unchanged)`,
     );
   }
-  if (unmatchedIds.length > 0) {
+  for (const decline of declined) {
     logger.info(
-      `Session ${sessionId}: ${unmatchedIds.length} preserved interim row(s) matched nothing in the turn `
-      + `transcript — left unrepaired, so any stream-only text in them persists`,
+      `[interim-observe] session=${sessionId} row=${decline.id} declined=${decline.reason} `
+      + `best-match=${decline.bestMatchChars}ch qualifying=${decline.qualifyingMessages} `
+      + `(row kept as-is; any stream-only text in it persists)`,
     );
   }
 }

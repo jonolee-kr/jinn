@@ -146,7 +146,7 @@ import { readJsonBody, readBodyRaw } from "./http-helpers.js";
 import { resolveMessageAudiences, speechContextApplies } from "./speech-context.js";
 import { isJsonMediaType } from "./media-type.js";
 import { readJsonlTail } from "./jsonl-tail.js";
-import { completedStreamedBlockIds, repairPreservedInterimRows } from "./streamed-blocks.js";
+import { completedStreamedBlockIds, observePreservedInterimRows } from "./streamed-blocks.js";
 import { deliverClaimedSessionDelivery, notifyParentSession, notifyRateLimited, notifyRateLimitResumed, notifyDiscordChannel, notifyAttachedTalkSessions, recoverPendingSessionDeliveries } from "../sessions/callbacks.js";
 import { clearDelegationCompletionContract, DELEGATION_COMPLETION_TRACKED_META_KEY } from "../sessions/delegation-completion-contract.js";
 import { clipSessionMessage, neutralizeUntrustedRelayText, sessionCommGuards, prepareLateralSend, isDescendantOf, resolveCallerIdentity } from "./session-comm-guards.js";
@@ -7060,7 +7060,9 @@ async function runWebSession(
       error: result.error,
       streamedBlocks,
     });
-    repairPreservedInterimRows(currentSession.id, result, streamedBlocks, preservedMessageIds);
+    // Observe-only: logs what it would strip, writes nothing. Positioned here
+    // because the eventual mutating deploy must precede settlePartialMessages.
+    observePreservedInterimRows(currentSession.id, result, streamedBlocks, preservedMessageIds);
     // Durable structured blocks remain on their evidence row. Transient blocks
     // are deliberately not copied onto the final answer (live completion drops
     // task-list/progress rows), so the final boundary stays plain and canonical.

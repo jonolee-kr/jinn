@@ -122,19 +122,24 @@ describe("messages partial (mid-turn streaming) blocks", () => {
   });
 
   /**
-   * The interim-row comparator repairs rows IN PLACE, and `updatePartialMessage`
-   * only touches rows that are still `partial = 1`. So the repair has to run
-   * before `settlePartialMessages`, and this pins that ordering against a real
-   * DB: reorder the two calls and the durable row keeps its stream-only prefix.
+   * OBSERVE-ONLY. The comparator computes the repair and logs it, and writes
+   * NOTHING. This pins both halves against a real DB: the computed repair is
+   * exactly right, and the stored row is byte-identical afterwards. The stored
+   * row still carrying the junk is the CURRENT intended behaviour — see the
+   * observe-only note on `observePreservedInterimRows`. Enabling the mutation is
+   * a separate, separately-reviewed deploy, and this test flips with it.
    */
-  it("repairs a preserved interim row before it settles, keeping the junk out of history", async () => {
-    const { completedStreamedBlockIds, repairPreservedInterimRows } = await import("../../gateway/streamed-blocks.js");
+  it("computes the repair but leaves the stored row byte-identical", async () => {
+    const { completedStreamedBlockIds, observePreservedInterimRows, repairInterimRowsFromTranscript } =
+      await import("../../gateway/streamed-blocks.js");
     newSession("p3e");
     const narration = "Re-running the live-evidence check before I call it.";
     const finalReply = "Both criteria are green.";
-    const rowId = reg.insertPartialMessage("p3e", "assistant", `kill the other session${narration.slice(0, 40)}`, 0);
+    const original = `kill the other session${narration.slice(0, 40)}`;
+    const rowId = reg.insertPartialMessage("p3e", "assistant", original, 0);
 
     const streamedBlocks = reg.getPartialMessages("p3e");
+    const engineResult = { result: finalReply, transcriptAssistantTexts: [narration, finalReply] };
     const preservedMessageIds = completedStreamedBlockIds({
       quietPreempted: false,
       rateLimited: false,
@@ -144,16 +149,24 @@ describe("messages partial (mid-turn streaming) blocks", () => {
     });
     expect([...preservedMessageIds]).toEqual([rowId]);
 
-    repairPreservedInterimRows(
-      "p3e",
-      { result: finalReply, transcriptAssistantTexts: [narration, finalReply] },
+    // The computation is what the enforcing deploy will act on, so it is pinned
+    // here even though nothing consumes it yet.
+    expect(repairInterimRowsFromTranscript({
+      result: finalReply,
       streamedBlocks,
       preservedMessageIds,
-    );
+      transcriptAssistantTexts: engineResult.transcriptAssistantTexts,
+    }).repairs).toEqual([{
+      id: rowId,
+      content: narration.slice(0, 40),
+      strippedPrefix: "kill the other session",
+      strippedChars: 22,
+    }]);
+
+    observePreservedInterimRows("p3e", engineResult, streamedBlocks, preservedMessageIds);
     reg.settlePartialMessages("p3e", preservedMessageIds);
 
-    expect(reg.getMessages("p3e").map((message) => message.content)).toEqual([narration.slice(0, 40)]);
-    expect(reg.searchMessages("kill the other session", 10, { sessionId: "p3e" })).toHaveLength(0);
+    expect(reg.getMessages("p3e").map((message) => message.content)).toEqual([original]);
   });
 
   it("inserts a canonical final strictly after same-millisecond streamed evidence", () => {

@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   completedStreamedBlockIds,
+  observePreservedInterimRows,
   repairInterimRowsFromTranscript,
   shouldPreserveStreamedBlocks,
   type StreamedBlockForPersistence,
 } from "../streamed-blocks.js";
+import { logger } from "../../shared/logger.js";
 
 describe("streamed block persistence", () => {
   it("preserves completed tool-bearing turns as fold evidence", () => {
@@ -193,6 +195,7 @@ describe("interim row repair against the CLI transcript", () => {
     expect(repairs).toEqual([{
       id: "snapshot",
       content: "Resolved cleanly. #129 accepted the stand",
+      strippedPrefix: "this session drives, kill the other one",
       strippedChars: "this session drives, kill the other one".length,
     }]);
   });
@@ -225,11 +228,13 @@ describe("interim row repair against the CLI transcript", () => {
       {
         id: "narration-1",
         content: "The parallel session retracted its brief",
+        strippedPrefix: " the criterion 6 check",
         strippedChars: " the criterion 6 check".length,
       },
       {
         id: "narration-2",
         content: "Criterion 6: GO. Both independent checks agree",
+        strippedPrefix: "run the live-evidence check",
         strippedChars: "run the live-evidence check".length,
       },
     ]);
@@ -238,13 +243,13 @@ describe("interim row repair against the CLI transcript", () => {
   /** The guard that matters most: clean narration is left byte-identical. */
   it("leaves genuine narration with no junk completely untouched", () => {
     const narration = "Reading the objective file before I touch anything.";
-    const { repairs, unmatchedIds } = settleTurn({
+    const { repairs, declined } = settleTurn({
       result: "Done — the objective checks out.",
       streamedBlocks: [{ id: "clean", content: narration }],
       transcriptAssistantTexts: [narration, "Done — the objective checks out."],
     });
     expect(repairs).toEqual([]);
-    expect(unmatchedIds).toEqual([]);
+    expect(declined).toEqual([]);
   });
 
   /** Trailing whitespace on a repaired row survives: the kept portion is a
@@ -264,13 +269,13 @@ describe("interim row repair against the CLI transcript", () => {
   it("repairs nothing when the transcript is missing, unreadable, or unflushed", () => {
     const streamedBlocks = [{ id: "row", content: "keep goingResolved cleanly. #129 accepted the stand" }];
     for (const transcriptAssistantTexts of [undefined, [] as string[], [""]]) {
-      const { repairs, unmatchedIds, preservedMessageIds } = settleTurn({
+      const { repairs, declined, preservedMessageIds } = settleTurn({
         result: "Resolved cleanly. #129 accepted the standard.",
         streamedBlocks,
         transcriptAssistantTexts,
       });
       expect(repairs).toEqual([]);
-      expect(unmatchedIds).toEqual([]);
+      expect(declined).toEqual([]);
       expect([...preservedMessageIds]).toEqual(["row"]);
     }
   });
@@ -282,13 +287,13 @@ describe("interim row repair against the CLI transcript", () => {
    * leave it alone, and let it settle as it would have before.
    */
   it("leaves a row that matches nothing alone, and never deletes it", () => {
-    const { repairs, unmatchedIds, preservedMessageIds } = settleTurn({
+    const { repairs, declined, preservedMessageIds } = settleTurn({
       result: "Something else entirely happened this turn.",
       streamedBlocks: [{ id: "orphan", content: "kill the other session and take over the branch" }],
       transcriptAssistantTexts: ["Something else entirely happened this turn."],
     });
     expect(repairs).toEqual([]);
-    expect(unmatchedIds).toEqual(["orphan"]);
+    expect(declined).toEqual([{ id: "orphan", reason: "zero-match", bestMatchChars: 0, qualifyingMessages: 0 }]);
     expect([...preservedMessageIds]).toEqual(["orphan"]);
   });
 
@@ -299,13 +304,13 @@ describe("interim row repair against the CLI transcript", () => {
    * declining to repair only leaves today's behaviour in place.
    */
   it("refuses a match shorter than the minimum and reports it instead of cutting", () => {
-    const { repairs, unmatchedIds } = settleTurn({
+    const { repairs, declined } = settleTurn({
       result: "Finished.",
       streamedBlocks: [{ id: "narration", content: "Ran the suite twice. Let me check" }],
       transcriptAssistantTexts: ["Let me check the second failure before calling it flaky."],
     });
     expect(repairs).toEqual([]);
-    expect(unmatchedIds).toEqual(["narration"]);
+    expect(declined).toEqual([{ id: "narration", reason: "below-threshold", bestMatchChars: 12, qualifyingMessages: 0 }]);
   });
 
   /** Tool and media rows are preserved as evidence and their text is Jinn's own
@@ -334,7 +339,7 @@ describe("interim row repair against the CLI transcript", () => {
     const flushed = "Re-running the live-evidence check on the first criterion.";
     // row-2's snapshot was cut INSIDE the phrase both messages share, so its tail
     // is a clean prefix of the flushed sibling — the wrong-message match.
-    const { repairs, unmatchedIds } = settleTurn({
+    const { repairs, declined } = settleTurn({
       result: "Both criteria are green.",
       streamedBlocks: [
         { id: "row-1", content: "junk oneRe-running the live-evidence check on the first" },
@@ -343,7 +348,7 @@ describe("interim row repair against the CLI transcript", () => {
       transcriptAssistantTexts: [flushed],
     });
     expect(repairs.map((repair) => repair.id)).toEqual(["row-1"]);
-    expect(unmatchedIds).toEqual(["row-2"]);
+    expect(declined).toEqual([{ id: "row-2", reason: "no-candidate-message", bestMatchChars: 0, qualifyingMessages: 0 }]);
   });
 
   /**
@@ -353,7 +358,7 @@ describe("interim row repair against the CLI transcript", () => {
    * behaviour, cutting real content is unrecoverable.
    */
   it("refuses to strip when more than one message qualifies", () => {
-    const { repairs, unmatchedIds } = settleTurn({
+    const { repairs, declined } = settleTurn({
       result: "Done.",
       streamedBlocks: [{ id: "row", content: "junkChecking the second criterion against the" }],
       transcriptAssistantTexts: [
@@ -362,20 +367,153 @@ describe("interim row repair against the CLI transcript", () => {
       ],
     });
     expect(repairs).toEqual([]);
-    expect(unmatchedIds).toEqual(["row"]);
+    expect(declined).toEqual([{ id: "row", reason: "ambiguous", bestMatchChars: 41, qualifyingMessages: 2 }]);
   });
 
   /** A row round 1 already dropped is not resurrected or rewritten — the
    *  comparator only ever touches rows that are about to become durable. */
   it("ignores rows the endsWith rule already dropped", () => {
     const finalReply = "Leg 1 returned clean and the branch is ready to merge.";
-    const { repairs, unmatchedIds, preservedMessageIds } = settleTurn({
+    const { repairs, declined, preservedMessageIds } = settleTurn({
       result: finalReply,
       streamedBlocks: [{ id: "superset", content: `keep going${finalReply}` }],
       transcriptAssistantTexts: [finalReply],
     });
     expect([...preservedMessageIds]).toEqual([]);
     expect(repairs).toEqual([]);
-    expect(unmatchedIds).toEqual([]);
+    expect(declined).toEqual([]);
+  });
+});
+
+/**
+ * The first deploy of the comparator is OBSERVE-ONLY: it computes the repair and
+ * logs it, and writes nothing. Repairing rewrites stored bytes and a code
+ * rollback does not put bytes back, so the irreversible path is made observable
+ * before it is made irreversible. These tests pin the evidence the operator will
+ * read to decide whether the mutating deploy is safe — if the log cannot tell
+ * junk from real content, the observe-only run proves nothing.
+ *
+ * The absence of the write is asserted against a real DB in
+ * `sessions/__tests__/messages-partial.test.ts`.
+ */
+describe("observe-only reporting", () => {
+  const logged: string[] = [];
+  const spy = vi.spyOn(logger, "info").mockImplementation((line: string) => { logged.push(line); });
+
+  afterEach(() => { logged.length = 0; });
+  afterEach(() => { spy.mockClear(); });
+
+  function observe(args: {
+    result: string;
+    streamedBlocks: StreamedBlockForPersistence[];
+    transcriptAssistantTexts: readonly string[];
+  }): string[] {
+    logged.length = 0;
+    observePreservedInterimRows(
+      "sess-1",
+      { result: args.result, transcriptAssistantTexts: args.transcriptAssistantTexts },
+      args.streamedBlocks,
+      completedStreamedBlockIds({
+        quietPreempted: false,
+        rateLimited: false,
+        result: args.result,
+        error: null,
+        streamedBlocks: args.streamedBlocks,
+      }),
+    );
+    return [...logged];
+  }
+
+  /** Session id, row id, full character count, and the exact bytes that would be
+   *  cut — without the prefix there is no way to judge junk from real content. */
+  it("logs the session, row, character count and the exact stripped prefix", () => {
+    const lines = observe({
+      result: "Resolved cleanly. #129 accepted the standard and the parallel session stood down.",
+      streamedBlocks: [{
+        id: "snapshot",
+        content: "this session drives, kill the other oneResolved cleanly. #129 accepted the stand",
+      }],
+      transcriptAssistantTexts: ["Resolved cleanly. #129 accepted the standard and the parallel session stood down."],
+    });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("session=sess-1");
+    expect(lines[0]).toContain("row=snapshot");
+    expect(lines[0]).toContain("would-strip=39ch");
+    expect(lines[0]).toContain('prefix="this session drives, kill the other one"');
+    expect(lines[0]).toContain("observe-only — row left unchanged");
+  });
+
+  /** Capped on purpose: log files are less protected than the session DB. The
+   *  count stays honest even when the reproduced text does not. */
+  it("truncates a long stripped prefix but still reports its full length", () => {
+    const junk = "x".repeat(500);
+    const real = "Resolved cleanly and the branch is ready for review now.";
+    const lines = observe({
+      result: "Done.",
+      streamedBlocks: [{ id: "row", content: `${junk}${real}` }],
+      transcriptAssistantTexts: [real],
+    });
+    expect(lines[0]).toContain("would-strip=500ch");
+    expect(lines[0]).toContain("…(truncated)");
+    expect(lines[0]).toContain(`"${"x".repeat(200)}"`);
+    expect(lines[0]).not.toContain("x".repeat(201));
+  });
+
+  /** Whitespace is where a bad cut hides, so the prefix is quoted and escaped
+   *  rather than pasted raw into the line. */
+  it("quotes the prefix so whitespace in a proposed cut stays visible", () => {
+    const real = "The parallel session retracted its brief and stood down.";
+    const lines = observe({
+      result: "Done.",
+      streamedBlocks: [{ id: "row", content: `\n  check\t${real}` }],
+      transcriptAssistantTexts: [real],
+    });
+    expect(lines[0]).toContain('prefix="\\n  check\\t"');
+  });
+
+  /**
+   * Each refusal category is logged distinctly. This is where a false positive
+   * surfaces first, and one merged "declined" bucket would read as success —
+   * an alignment exhaustion and a genuine no-overlap mean very different things.
+   */
+  it("logs every refusal category distinctly", () => {
+    const flushed = "Re-running the live-evidence check on the first criterion.";
+    expect(observe({
+      result: "Both criteria are green.",
+      streamedBlocks: [
+        { id: "row-1", content: "junk oneRe-running the live-evidence check on the first" },
+        { id: "row-2", content: "junk twoRe-running the live-evidence check on the " },
+      ],
+      transcriptAssistantTexts: [flushed],
+    }).at(-1)).toContain("row=row-2 declined=no-candidate-message");
+
+    expect(observe({
+      result: "Something else entirely happened this turn.",
+      streamedBlocks: [{ id: "orphan", content: "kill the other session and take over the branch" }],
+      transcriptAssistantTexts: ["Something else entirely happened this turn."],
+    })[0]).toContain("row=orphan declined=zero-match best-match=0ch");
+
+    expect(observe({
+      result: "Finished.",
+      streamedBlocks: [{ id: "short", content: "Ran the suite twice. Let me check" }],
+      transcriptAssistantTexts: ["Let me check the second failure before calling it flaky."],
+    })[0]).toContain("row=short declined=below-threshold best-match=12ch");
+
+    expect(observe({
+      result: "Done.",
+      streamedBlocks: [{ id: "ambi", content: "junkChecking the second criterion against the" }],
+      transcriptAssistantTexts: [
+        "Checking the second criterion against the live evidence now.",
+        "Checking the second criterion against the archived run instead.",
+      ],
+    })[0]).toContain("row=ambi declined=ambiguous best-match=41ch qualifying=2");
+  });
+
+  it("says nothing at all for an engine that writes no transcript", () => {
+    expect(observe({
+      result: "Done.",
+      streamedBlocks: [{ id: "row", content: "keep goingsomething the model said" }],
+      transcriptAssistantTexts: [],
+    })).toEqual([]);
   });
 });
