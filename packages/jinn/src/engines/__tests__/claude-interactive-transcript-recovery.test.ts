@@ -13,6 +13,10 @@ import {
   findTranscriptForSession,
   lastAssistantTextFromTranscript,
 } from "../claude-interactive.js";
+import {
+  completedStreamedBlockIds,
+  repairInterimRowsFromTranscript,
+} from "../../gateway/streamed-blocks.js";
 
 /** Write a minimal Claude transcript (JSONL) with the given assistant texts in order. */
 function writeTranscript(dir: string, sessionId: string, assistantTexts: string[]): string {
@@ -163,10 +167,9 @@ describe("turn assistant texts (provenance for interim-row repair)", () => {
     ]);
   });
 
-  it("scopes to the turn window and drops reasoning-only messages", () => {
+  it("scopes to the turn window", () => {
     const raw = [
       line("a previous turn", "2026-06-16T10:00:00.000Z"),
-      line("<thinking>private</thinking>", "2026-06-16T10:00:10.000Z"),
       line("this turn's narration", "2026-06-16T10:00:11.000Z"),
       line("this turn's reply", "2026-06-16T10:00:12.000Z"),
     ].join("\n") + "\n";
@@ -176,8 +179,73 @@ describe("turn assistant texts (provenance for interim-row repair)", () => {
     ]);
   });
 
+  /**
+   * RAW, not normalized. This is provenance — the comparator's whole premise is
+   * that it holds the CLI's actual bytes, so it must not trim indentation or
+   * excise reasoning-shaped literal text. `lastAssistantTextFromTranscript`
+   * still normalizes for its own callers; that is asserted separately above.
+   */
+  it("returns the CLI's bytes verbatim — no trim, no reasoning strip", () => {
+    const raw = [
+      line("    indented, and kept that way\n"),
+      line("prose that mentions <thinking>a tag</thinking> on purpose"),
+      line("<thinking>a reasoning-only message still occupies its slot</thinking>"),
+    ].join("\n") + "\n";
+    expect(assistantTextsFromTranscriptContent(raw)).toEqual([
+      "    indented, and kept that way\n",
+      "prose that mentions <thinking>a tag</thinking> on purpose",
+      "<thinking>a reasoning-only message still occupies its slot</thinking>",
+    ]);
+  });
+
   it("returns an empty list rather than throwing on a transcript with no assistant text", () => {
     expect(assistantTextsFromTranscriptContent("")).toEqual([]);
     expect(assistantTextsFromTranscriptContent("not json\n{}\n")).toEqual([]);
+  });
+});
+
+/**
+ * End-to-end over the seam that matters: a real transcript on disk, read the way
+ * settle reads it, feeding the comparator. Asserting the comparator against
+ * hand-written texts cannot catch normalization, because normalization happens
+ * in the extractor — these two shapes only fail if the whole path is byte-exact.
+ */
+describe("transcript → comparator, byte-exact end to end", () => {
+  const transcriptOf = (texts: string[]) => texts
+    .map((text) => JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }))
+    .join("\n") + "\n";
+
+  function repairFromTranscript(rowContent: string, messages: string[], result: string) {
+    const streamedBlocks = [{ id: "row", content: rowContent }];
+    return repairInterimRowsFromTranscript({
+      result,
+      streamedBlocks,
+      preservedMessageIds: completedStreamedBlockIds({
+        quietPreempted: false,
+        rateLimited: false,
+        result,
+        error: null,
+        streamedBlocks,
+      }),
+      transcriptAssistantTexts: assistantTextsFromTranscriptContent(transcriptOf(messages)),
+    });
+  }
+
+  it("retains a message's genuine leading indentation", () => {
+    const { repairs } = repairFromTranscript(
+      "stream junk    Indented block that the model actually",
+      ["    Indented block that the model actually wrote out."],
+      "Done.",
+    );
+    expect(repairs[0]?.content).toBe("    Indented block that the model actually");
+  });
+
+  it("does not miscut a message whose prose literally contains <thinking> markup", () => {
+    const { repairs } = repairFromTranscript(
+      "junkThe gate strips <thinking>private</thinking> before",
+      ["The gate strips <thinking>private</thinking> before persisting anything."],
+      "Understood.",
+    );
+    expect(repairs[0]?.content).toBe("The gate strips <thinking>private</thinking> before");
   });
 });

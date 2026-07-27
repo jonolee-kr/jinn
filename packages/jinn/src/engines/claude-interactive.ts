@@ -145,12 +145,21 @@ function transcriptLineTimestampMs(msg: any): number | undefined {
 }
 
 /**
- * EVERY assistant message the transcript holds for this turn, in order.
+ * EVERY assistant message the transcript holds for this turn, in order, as the
+ * CLI's RAW bytes.
  *
  * The interim-row comparator needs all of them, not just the last: narration
  * written before a tool call is its own assistant message, and it will not
- * prefix the final reply. `lastAssistantTextFromTranscript` is the tail of this.
- * Takes already-read content so the settle path can share one read.
+ * prefix the final reply.
+ *
+ * Deliberately UNNORMALIZED. This is provenance, and the comparator's premise is
+ * byte-exactness — normalizing here would break it in both directions: trimming
+ * loses a message's genuine leading indentation, so a row's real whitespace
+ * stops matching and gets cut as junk, and excising reasoning-SHAPED literal
+ * text mangles any message that merely discusses such a tag. `stripReasoningBlocks`
+ * therefore lives in `lastAssistantTextFromTranscript` below, which is the only
+ * path the recovery/backfill callers use. Takes already-read content so the
+ * settle path can share one read.
  */
 export function assistantTextsFromTranscriptContent(raw: string, afterMs?: number): string[] {
   const texts: string[] = [];
@@ -166,23 +175,29 @@ export function assistantTextsFromTranscriptContent(raw: string, afterMs?: numbe
     }
     const content = msg?.message?.content;
     if (!Array.isArray(content)) continue;
-    // Strip AFTER the join, never per-block: this reconstruction concatenates the
-    // text blocks with no separator, so a reasoning block can straddle two of them
-    // and is only matchable once they are one string. Stripping before the
-    // emptiness check also means a message that was ENTIRELY reasoning is skipped
-    // rather than returned — both callers gate on this result, and the lost-Stop
-    // watchdog below would otherwise pass its gate on unstripped text and settle
-    // the turn empty. Recovery falls back to the last message with real content.
-    const text = stripReasoningBlocks(content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join(""));
+    // Joined with NO separator, exactly as the CLI wrote it. A reasoning block can
+    // straddle two text blocks and is only matchable once they are one string, so
+    // any stripping has to happen after this join — see lastAssistantTextFromTranscript.
+    const text = content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join("");
     if (text) texts.push(text);
   }
   return texts;
 }
 
+/** Last assistant text of the turn, normalized for the recovery/backfill callers.
+ *
+ *  Strips AFTER the join (a reasoning block can straddle two text blocks) and
+ *  BEFORE the emptiness check, so a message that was ENTIRELY reasoning is
+ *  skipped rather than returned — both callers gate on this result, and the
+ *  lost-Stop watchdog would otherwise pass its gate on unstripped text and settle
+ *  the turn empty. Recovery falls back to the last message with real content. */
 export function lastAssistantTextFromTranscript(transcriptPath: string, afterMs?: number): string | undefined {
   let raw: string;
   try { raw = fs.readFileSync(transcriptPath, "utf-8"); } catch { return undefined; }
-  return assistantTextsFromTranscriptContent(raw, afterMs).at(-1);
+  return assistantTextsFromTranscriptContent(raw, afterMs)
+    .map(stripReasoningBlocks)
+    .filter(Boolean)
+    .at(-1);
 }
 
 export function stripReasoningBlocks(text: string): string {

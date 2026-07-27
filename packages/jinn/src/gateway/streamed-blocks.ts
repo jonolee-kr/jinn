@@ -158,11 +158,15 @@ function longestSuffixPrefixOverlap(a: string, b: string): number {
  * shape; they keep the engine-agnostic `endsWith` rule above and nothing more.
  * Codex has not been sampled — this makes no claim either way about it.
  *
- * Fail-open throughout. No transcript, an unflushed one, a zero-length match, or
- * a match too short to trust all mean "leave the row exactly as it is". A row
- * that shares nothing with the transcript could be pure stream junk OR real text
- * the transcript has not flushed yet, and deleting on that ambiguity is where
- * catastrophic loss would come from — so this function has no delete path at all.
+ * Fail-open throughout, and ambiguity always refuses. No transcript, an
+ * unflushed one, a zero-length match, a match too short to trust, and a row that
+ * qualifies against more than one message all mean "leave the row exactly as it
+ * is". A row that shares nothing with the transcript could be pure stream junk OR
+ * real text the transcript has not flushed yet, and deleting on that ambiguity is
+ * where catastrophic loss would come from — so there is no delete path at all.
+ *
+ * Compares against RAW transcript bytes. Normalized provenance cannot be
+ * byte-exact: see `assistantTextsFromTranscriptContent`.
  */
 export function repairInterimRowsFromTranscript(args: {
   result: string | null | undefined;
@@ -170,13 +174,27 @@ export function repairInterimRowsFromTranscript(args: {
   preservedMessageIds: ReadonlySet<string>;
   transcriptAssistantTexts: readonly string[] | undefined;
 }): InterimRowRepairReport {
-  const empty: InterimRowRepairReport = { repairs: [], unmatchedIds: [] };
-  // A message shorter than the threshold can never produce a usable match.
-  const texts = (args.transcriptAssistantTexts ?? []).filter((text) => text.length >= MIN_TRANSCRIPT_MATCH_CHARS);
-  if (texts.length === 0) return empty;
+  const texts = args.transcriptAssistantTexts ?? [];
+  // A message shorter than the threshold can never produce a usable match, so a
+  // turn with none at all has nothing to compare against.
+  if (!texts.some((text) => text.length >= MIN_TRANSCRIPT_MATCH_CHARS)) {
+    return { repairs: [], unmatchedIds: [] };
+  }
 
   const exactResult = args.result?.trim() ?? "";
   const report: InterimRowRepairReport = { repairs: [], unmatchedIds: [] };
+  // Monotonic alignment. Streamed prose rows and transcript assistant messages
+  // are both in turn order, so each row may only look at messages an earlier row
+  // has not already consumed. That is what removes the wrong-message class: when
+  // a row's own message has not flushed yet, its candidates are exhausted and it
+  // is refused, instead of silently binding to a sibling with a similar opener.
+  //
+  // The cursor advances ONLY on a confirmed match, which is what makes the
+  // non-1:1 cases safe. A tool row is skipped outright and consumes nothing. A
+  // message the stream never produced a row for (a dropped compaction message)
+  // is simply never consumed and later rows step past it. A row with no message
+  // leaves the cursor untouched, so it cannot strand the rows behind it.
+  let cursor = 0;
   for (const message of args.streamedBlocks) {
     if (!message.id || !args.preservedMessageIds.has(message.id)) continue;
     // Prose rows only. A tool or media row is preserved as evidence and its text
@@ -184,17 +202,26 @@ export function repairInterimRowsFromTranscript(args: {
     if (message.toolCall || message.media?.length) continue;
     if (!isPlainInterimProse(message, exactResult)) continue;
 
-    // Compare against every assistant message in the turn window, not just the
-    // last: narration written before a tool call belongs to an earlier message
-    // and will not prefix the final reply. Longest wins, which also means the
-    // least stripping when more than one message matches.
     const comparable = message.content.trimEnd();
-    const matched = texts.reduce((best, text) => Math.max(best, longestSuffixPrefixOverlap(comparable, text)), 0);
-    if (matched < MIN_TRANSCRIPT_MATCH_CHARS) {
+    const matches: Array<{ index: number; length: number }> = [];
+    for (let index = cursor; index < texts.length; index++) {
+      const text = texts[index];
+      if (text.length < MIN_TRANSCRIPT_MATCH_CHARS) continue;
+      const length = longestSuffixPrefixOverlap(comparable, text);
+      if (length >= MIN_TRANSCRIPT_MATCH_CHARS) matches.push({ index, length });
+    }
+    // Exactly one candidate or nothing happens. Zero means the row's message is
+    // absent — unflushed, dropped, or the row is pure stream junk — and more than
+    // one means two messages of this turn open alike and content cannot say which
+    // one the row came from. Both refuse: declining to repair costs today's
+    // behaviour, cutting real content is unrecoverable.
+    const match = matches.length === 1 ? matches[0] : undefined;
+    if (!match) {
       report.unmatchedIds.push(message.id);
       continue;
     }
-    const strippedChars = comparable.length - matched;
+    cursor = match.index + 1;
+    const strippedChars = comparable.length - match.length;
     if (strippedChars === 0) continue; // whole row is real — leave it byte-identical
     report.repairs.push({ id: message.id, content: message.content.slice(strippedChars), strippedChars });
   }

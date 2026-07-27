@@ -323,6 +323,48 @@ describe("interim row repair against the CLI transcript", () => {
     expect(repairs).toEqual([]);
   });
 
+  /**
+   * PARTIAL FLUSH. The turn produced two narration messages; only the first has
+   * reached the transcript when the turn settles. Both open with the same long
+   * phrase, so the unflushed row matches its SIBLING perfectly — a wrong-message
+   * strip that would cut genuine leading content. Order-alignment removes the
+   * class: row 1 consumes message 1, and row 2 then has no candidate left.
+   */
+  it("refuses a row whose own message has not flushed, even when a sibling shares its opening", () => {
+    const flushed = "Re-running the live-evidence check on the first criterion.";
+    // row-2's snapshot was cut INSIDE the phrase both messages share, so its tail
+    // is a clean prefix of the flushed sibling — the wrong-message match.
+    const { repairs, unmatchedIds } = settleTurn({
+      result: "Both criteria are green.",
+      streamedBlocks: [
+        { id: "row-1", content: "junk oneRe-running the live-evidence check on the first" },
+        { id: "row-2", content: "junk twoRe-running the live-evidence check on the " },
+      ],
+      transcriptAssistantTexts: [flushed],
+    });
+    expect(repairs.map((repair) => repair.id)).toEqual(["row-1"]);
+    expect(unmatchedIds).toEqual(["row-2"]);
+  });
+
+  /**
+   * AMBIGUITY REFUSES. Two messages of the same turn open with the same 24+ char
+   * phrase and the row qualifies against both. There is no content-only way to
+   * tell which one it came from, so it is refused — refusing costs today's
+   * behaviour, cutting real content is unrecoverable.
+   */
+  it("refuses to strip when more than one message qualifies", () => {
+    const { repairs, unmatchedIds } = settleTurn({
+      result: "Done.",
+      streamedBlocks: [{ id: "row", content: "junkChecking the second criterion against the" }],
+      transcriptAssistantTexts: [
+        "Checking the second criterion against the live evidence now.",
+        "Checking the second criterion against the archived run instead.",
+      ],
+    });
+    expect(repairs).toEqual([]);
+    expect(unmatchedIds).toEqual(["row"]);
+  });
+
   /** A row round 1 already dropped is not resurrected or rewritten — the
    *  comparator only ever touches rows that are about to become durable. */
   it("ignores rows the endsWith rule already dropped", () => {
