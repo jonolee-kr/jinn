@@ -93,9 +93,7 @@ export function sumTranscriptUsage(content: string, afterMs?: number): Transcrip
 
 /** Most recent turn's input-context size (input + cache-read + cache-creation
  *  tokens) from the transcript — how full the window is. Undefined if no usage. */
-function lastTurnContextTokens(transcriptPath: string): number | undefined {
-  let content: string;
-  try { content = fs.readFileSync(transcriptPath, "utf-8"); } catch { return undefined; }
+function lastTurnContextTokens(content: string): number | undefined {
   let last: number | undefined;
   for (const line of content.split("\n")) {
     const t = line.trim();
@@ -146,10 +144,16 @@ function transcriptLineTimestampMs(msg: any): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-export function lastAssistantTextFromTranscript(transcriptPath: string, afterMs?: number): string | undefined {
-  let raw: string;
-  try { raw = fs.readFileSync(transcriptPath, "utf-8"); } catch { return undefined; }
-  let last: string | undefined;
+/**
+ * EVERY assistant message the transcript holds for this turn, in order.
+ *
+ * The interim-row comparator needs all of them, not just the last: narration
+ * written before a tool call is its own assistant message, and it will not
+ * prefix the final reply. `lastAssistantTextFromTranscript` is the tail of this.
+ * Takes already-read content so the settle path can share one read.
+ */
+export function assistantTextsFromTranscriptContent(raw: string, afterMs?: number): string[] {
+  const texts: string[] = [];
   for (const line of raw.split("\n")) {
     const t = line.trim();
     if (!t) continue;
@@ -170,9 +174,15 @@ export function lastAssistantTextFromTranscript(transcriptPath: string, afterMs?
     // watchdog below would otherwise pass its gate on unstripped text and settle
     // the turn empty. Recovery falls back to the last message with real content.
     const text = stripReasoningBlocks(content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join(""));
-    if (text) last = text;
+    if (text) texts.push(text);
   }
-  return last;
+  return texts;
+}
+
+export function lastAssistantTextFromTranscript(transcriptPath: string, afterMs?: number): string | undefined {
+  let raw: string;
+  try { raw = fs.readFileSync(transcriptPath, "utf-8"); } catch { return undefined; }
+  return assistantTextsFromTranscriptContent(raw, afterMs).at(-1);
 }
 
 export function stripReasoningBlocks(text: string): string {
@@ -184,9 +194,7 @@ export function stripReasoningBlocks(text: string): string {
 
 /** Cost for ONE turn. `afterMs` (the turn's start) scopes the cumulative
  *  transcript to this turn — see sumTranscriptUsage. */
-function computeInteractiveCost(transcriptPath: string, model?: string, afterMs?: number): { cost: number; turns: number } | null {
-  let content: string;
-  try { content = fs.readFileSync(transcriptPath, "utf-8"); } catch { return null; }
+function computeInteractiveCost(content: string, model?: string, afterMs?: number): { cost: number; turns: number } | null {
   const u = sumTranscriptUsage(content, afterMs);
   if (u.assistantTurns === 0) return null;
   const price = (model && MODEL_PRICES[model]) || DEFAULT_PRICE;
@@ -1070,17 +1078,40 @@ export class InteractiveClaudeEngine implements InterruptibleEngine, PtyViewEngi
       this.maybeEmitBackground(jinnSessionId);
     }
 
-    // Reconstruct cost from the transcript (the Stop hook carries no cost).
+    // ONE read of the turn's transcript, shared by everything below it: cost,
+    // the context meter, and the interim-row comparator. Unreadable or absent is
+    // not an error here — every consumer is optional and degrades to its
+    // pre-existing no-transcript behaviour.
     const transcriptPath = resolver.transcriptPath;
-    if (transcriptPath && !result.error) {
+    let transcriptContent: string | undefined;
+    if (transcriptPath) {
+      try {
+        transcriptContent = fs.readFileSync(transcriptPath, "utf-8");
+      } catch (error) {
+        logger.info(
+          `InteractiveClaudeEngine: transcript unreadable at settle for ${jinnSessionId} `
+          + `(${transcriptPath}): ${error instanceof Error ? error.message : String(error)} — `
+          + `skipping cost, context meter and interim-row repair for this turn`,
+        );
+      }
+    }
+    // Reconstruct cost from the transcript (the Stop hook carries no cost).
+    if (transcriptContent !== undefined && !result.error) {
       // Scope to THIS turn: the transcript is cumulative and the caller adds
       // result.cost to the session total, so an unscoped sum over-counts.
-      const cost = computeInteractiveCost(transcriptPath, opts.model, turnStartedAt);
+      const cost = computeInteractiveCost(transcriptContent, opts.model, turnStartedAt);
       if (cost) { result.cost = cost.cost; result.numTurns = cost.turns; }
       // Context-meter: most recent turn's input context (input + cache), mirroring
       // headless claude.ts so interactive/CLI-view turns also populate the meter.
-      const ctx = lastTurnContextTokens(transcriptPath);
+      const ctx = lastTurnContextTokens(transcriptContent);
       if (ctx) result.contextTokens = ctx;
+    }
+    // Provenance for the interim-row comparator at settle: the CLI's own record
+    // of what it actually said this turn. Anything a streamed row carries AHEAD
+    // of one of these texts was never part of the reply. Claude-only — no other
+    // engine writes a transcript we can compare against.
+    if (transcriptContent !== undefined) {
+      result.transcriptAssistantTexts = assistantTextsFromTranscriptContent(transcriptContent, turnStartedAt);
     }
     // Recover lost result text: if the turn settled with no text and no API-level
     // failure, the Stop hook (which carries last_assistant_message) was dropped —

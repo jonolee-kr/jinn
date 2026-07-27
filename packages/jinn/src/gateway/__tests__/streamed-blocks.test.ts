@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   completedStreamedBlockIds,
+  repairInterimRowsFromTranscript,
   shouldPreserveStreamedBlocks,
+  type StreamedBlockForPersistence,
 } from "../streamed-blocks.js";
 
 describe("streamed block persistence", () => {
@@ -130,5 +132,208 @@ describe("streamed block persistence", () => {
         { id: "final", content: "final" },
       ],
     })]).toEqual(["first", "tool", "final"]);
+  });
+});
+
+/**
+ * Round 2. The `endsWith` rule above only catches a row that is a true SUPERSET
+ * of the final result, and live interim rows are not that shape: they are
+ * partial snapshots — stream-only junk plus a PREFIX of a reply, cut wherever
+ * the row was last coalesced — so they end with nothing in particular, stay
+ * preserved, and reach storage as durable messages.
+ *
+ * Three content-shape predicates have now failed on this, for three different
+ * reasons, so these tests are built on provenance instead: the Claude CLI writes
+ * its own transcript and this text is absent from it.
+ */
+describe("interim row repair against the CLI transcript", () => {
+  /** Run a turn through the real pipeline: round 1 decides what survives, then
+   *  the comparator repairs what it preserved. Rows must genuinely reach the
+   *  comparator, not be handed to it by the test. */
+  function settleTurn(args: {
+    result: string;
+    streamedBlocks: StreamedBlockForPersistence[];
+    transcriptAssistantTexts: readonly string[] | undefined;
+  }) {
+    const preservedMessageIds = completedStreamedBlockIds({
+      quietPreempted: false,
+      rateLimited: false,
+      result: args.result,
+      error: null,
+      streamedBlocks: args.streamedBlocks,
+    });
+    return {
+      preservedMessageIds,
+      ...repairInterimRowsFromTranscript({
+        result: args.result,
+        streamedBlocks: args.streamedBlocks,
+        preservedMessageIds,
+        transcriptAssistantTexts: args.transcriptAssistantTexts,
+      }),
+    };
+  }
+
+  /**
+   * Production shape 1 — session b93cb189, ts 1785145266155, claude/opus-5.
+   * A bare suggestion fused to the front of a snapshot of the final reply, cut
+   * mid-word ("the stand"). ts 1785145281222 held the clean complete twin and
+   * BOTH rows went durable. The junk here is the model's guess at the next user
+   * turn; no markup, so nothing to strip by shape.
+   */
+  it("strips a bare suggestion fused to a mid-word snapshot of the final reply", () => {
+    const finalReply = "Resolved cleanly. #129 accepted the standard and the parallel session stood down.";
+    const { repairs } = settleTurn({
+      result: finalReply,
+      streamedBlocks: [{
+        id: "snapshot",
+        content: "this session drives, kill the other oneResolved cleanly. #129 accepted the stand",
+      }],
+      transcriptAssistantTexts: [finalReply],
+    });
+    expect(repairs).toEqual([{
+      id: "snapshot",
+      content: "Resolved cleanly. #129 accepted the stand",
+      strippedChars: "this session drives, kill the other one".length,
+    }]);
+  });
+
+  /**
+   * Production shapes 2 and 3 — session 6fb2bfa9, ts 1785145228030 and
+   * 1785145252480, in the multi-message turn they actually came from. Both rows
+   * are LEGITIMATE pre-tool narration with a bare suggestion welded on the
+   * front: deleting them would destroy real narration, which is why this repairs
+   * rather than drops. Each must match its OWN message — narration for the first
+   * does not prefix the second, and neither prefixes the final reply.
+   *
+   * The quoted production text is carried past the CTO's "…" elision; the rows
+   * themselves ran longer than the excerpt.
+   */
+  it("strips fused junk from pre-tool narration, matching each row to its own message", () => {
+    const narration1 = "The parallel session retracted its brief. Re-running the live-evidence check now.";
+    const narration2 = "Criterion 6: GO. Both independent checks agree and nothing is outstanding.";
+    const finalReply = "Both criteria are green. Nothing further is blocking the release.";
+    const { repairs } = settleTurn({
+      result: finalReply,
+      streamedBlocks: [
+        { id: "narration-1", content: " the criterion 6 checkThe parallel session retracted its brief" },
+        { id: "tool", content: "Used Bash", toolCall: "Bash" },
+        { id: "narration-2", content: "run the live-evidence checkCriterion 6: GO. Both independent checks agree" },
+      ],
+      transcriptAssistantTexts: [narration1, narration2, finalReply],
+    });
+    expect(repairs).toEqual([
+      {
+        id: "narration-1",
+        content: "The parallel session retracted its brief",
+        strippedChars: " the criterion 6 check".length,
+      },
+      {
+        id: "narration-2",
+        content: "Criterion 6: GO. Both independent checks agree",
+        strippedChars: "run the live-evidence check".length,
+      },
+    ]);
+  });
+
+  /** The guard that matters most: clean narration is left byte-identical. */
+  it("leaves genuine narration with no junk completely untouched", () => {
+    const narration = "Reading the objective file before I touch anything.";
+    const { repairs, unmatchedIds } = settleTurn({
+      result: "Done — the objective checks out.",
+      streamedBlocks: [{ id: "clean", content: narration }],
+      transcriptAssistantTexts: [narration, "Done — the objective checks out."],
+    });
+    expect(repairs).toEqual([]);
+    expect(unmatchedIds).toEqual([]);
+  });
+
+  /** Trailing whitespace on a repaired row survives: the kept portion is a
+   *  byte-exact tail of the original, not a re-trimmed reconstruction. */
+  it("keeps the retained portion byte-exact, trailing whitespace included", () => {
+    const narration = "Checking the transcript for provenance before deciding.";
+    const { repairs } = settleTurn({
+      result: "All clear.",
+      streamedBlocks: [{ id: "row", content: `junk textChecking the transcript for provenance\n\n` }],
+      transcriptAssistantTexts: [narration],
+    });
+    expect(repairs[0]?.content).toBe("Checking the transcript for provenance\n\n");
+  });
+
+  /** Fail-open: an engine that writes no transcript, or one that has not flushed
+   *  yet, must change nothing at all. */
+  it("repairs nothing when the transcript is missing, unreadable, or unflushed", () => {
+    const streamedBlocks = [{ id: "row", content: "keep goingResolved cleanly. #129 accepted the stand" }];
+    for (const transcriptAssistantTexts of [undefined, [] as string[], [""]]) {
+      const { repairs, unmatchedIds, preservedMessageIds } = settleTurn({
+        result: "Resolved cleanly. #129 accepted the standard.",
+        streamedBlocks,
+        transcriptAssistantTexts,
+      });
+      expect(repairs).toEqual([]);
+      expect(unmatchedIds).toEqual([]);
+      expect([...preservedMessageIds]).toEqual(["row"]);
+    }
+  });
+
+  /**
+   * Zero match: the row shares nothing with the transcript. It could be entirely
+   * stream-only OR real text the transcript has not flushed — and deleting on
+   * that ambiguity is exactly where catastrophic loss would come from. Report it,
+   * leave it alone, and let it settle as it would have before.
+   */
+  it("leaves a row that matches nothing alone, and never deletes it", () => {
+    const { repairs, unmatchedIds, preservedMessageIds } = settleTurn({
+      result: "Something else entirely happened this turn.",
+      streamedBlocks: [{ id: "orphan", content: "kill the other session and take over the branch" }],
+      transcriptAssistantTexts: ["Something else entirely happened this turn."],
+    });
+    expect(repairs).toEqual([]);
+    expect(unmatchedIds).toEqual(["orphan"]);
+    expect([...preservedMessageIds]).toEqual(["orphan"]);
+  });
+
+  /**
+   * Coincidence guard. A short overlap — here a sibling message opening with the
+   * same few words the narration happens to end on — is refused rather than cut,
+   * because cutting real narration off a durable row is unrecoverable while
+   * declining to repair only leaves today's behaviour in place.
+   */
+  it("refuses a match shorter than the minimum and reports it instead of cutting", () => {
+    const { repairs, unmatchedIds } = settleTurn({
+      result: "Finished.",
+      streamedBlocks: [{ id: "narration", content: "Ran the suite twice. Let me check" }],
+      transcriptAssistantTexts: ["Let me check the second failure before calling it flaky."],
+    });
+    expect(repairs).toEqual([]);
+    expect(unmatchedIds).toEqual(["narration"]);
+  });
+
+  /** Tool and media rows are preserved as evidence and their text is Jinn's own
+   *  label, not model output. Never re-cut those. */
+  it("never re-cuts a tool or media row", () => {
+    const narration = "Used Bash to re-run the failing spec and capture the output.";
+    const { repairs } = settleTurn({
+      result: "Green.",
+      streamedBlocks: [
+        { id: "tool", content: "junkUsed Bash to re-run the failing spec", toolCall: "Bash" },
+        { id: "media", content: "junkUsed Bash to re-run the failing spec", media: [{}] },
+      ],
+      transcriptAssistantTexts: [narration],
+    });
+    expect(repairs).toEqual([]);
+  });
+
+  /** A row round 1 already dropped is not resurrected or rewritten — the
+   *  comparator only ever touches rows that are about to become durable. */
+  it("ignores rows the endsWith rule already dropped", () => {
+    const finalReply = "Leg 1 returned clean and the branch is ready to merge.";
+    const { repairs, unmatchedIds, preservedMessageIds } = settleTurn({
+      result: finalReply,
+      streamedBlocks: [{ id: "superset", content: `keep going${finalReply}` }],
+      transcriptAssistantTexts: [finalReply],
+    });
+    expect([...preservedMessageIds]).toEqual([]);
+    expect(repairs).toEqual([]);
+    expect(unmatchedIds).toEqual([]);
   });
 });

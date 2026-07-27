@@ -121,6 +121,41 @@ describe("messages partial (mid-turn streaming) blocks", () => {
     expect(reg.searchMessages("transient", 10, { sessionId: "p3c" })).toHaveLength(0);
   });
 
+  /**
+   * The interim-row comparator repairs rows IN PLACE, and `updatePartialMessage`
+   * only touches rows that are still `partial = 1`. So the repair has to run
+   * before `settlePartialMessages`, and this pins that ordering against a real
+   * DB: reorder the two calls and the durable row keeps its stream-only prefix.
+   */
+  it("repairs a preserved interim row before it settles, keeping the junk out of history", async () => {
+    const { completedStreamedBlockIds, repairPreservedInterimRows } = await import("../../gateway/streamed-blocks.js");
+    newSession("p3e");
+    const narration = "Re-running the live-evidence check before I call it.";
+    const finalReply = "Both criteria are green.";
+    const rowId = reg.insertPartialMessage("p3e", "assistant", `kill the other session${narration.slice(0, 40)}`, 0);
+
+    const streamedBlocks = reg.getPartialMessages("p3e");
+    const preservedMessageIds = completedStreamedBlockIds({
+      quietPreempted: false,
+      rateLimited: false,
+      result: finalReply,
+      error: null,
+      streamedBlocks,
+    });
+    expect([...preservedMessageIds]).toEqual([rowId]);
+
+    repairPreservedInterimRows(
+      "p3e",
+      { result: finalReply, transcriptAssistantTexts: [narration, finalReply] },
+      streamedBlocks,
+      preservedMessageIds,
+    );
+    reg.settlePartialMessages("p3e", preservedMessageIds);
+
+    expect(reg.getMessages("p3e").map((message) => message.content)).toEqual([narration.slice(0, 40)]);
+    expect(reg.searchMessages("kill the other session", 10, { sessionId: "p3e" })).toHaveLength(0);
+  });
+
   it("inserts a canonical final strictly after same-millisecond streamed evidence", () => {
     newSession("p3d");
     const now = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);

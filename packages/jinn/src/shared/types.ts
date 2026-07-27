@@ -206,6 +206,12 @@ export interface EngineResult {
    *  tokens) — i.e. how full the context window currently is. Undefined when the
    *  engine doesn't surface usage. */
   contextTokens?: number;
+  /** Every assistant message the engine's OWN transcript recorded for this turn.
+   *  Provenance for repairing streamed interim rows at settle: text a row carries
+   *  ahead of one of these was never part of the reply. Only engines that write a
+   *  transcript we can read populate this — today that is the interactive Claude
+   *  CLI and nothing else. */
+  transcriptAssistantTexts?: readonly string[];
   error?: string;
   /**
    * Optional rate limit metadata returned by an engine.

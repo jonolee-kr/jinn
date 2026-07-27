@@ -53,7 +53,7 @@ import {
   normalizeBlockDeltaForTurn,
   type PartialStreamWriter,
 } from "./partial-stream.js";
-import { completedStreamedBlockIds } from "../gateway/streamed-blocks.js";
+import { completedStreamedBlockIds, repairPreservedInterimRows } from "../gateway/streamed-blocks.js";
 import {
   isDurableWorkflowUserMessageInterruption,
   workflowAttemptInterruptionCause,
@@ -689,6 +689,7 @@ export class SessionManager {
         error: result.error,
         streamedBlocks,
       });
+      repairPreservedInterimRows(session.id, result, streamedBlocks, preservedMessageIds);
       settlePartialMessages(session.id, preservedMessageIds);
       const streamedThrough = streamedBlocks.reduce(
         (latest, message) => Math.max(latest, message.timestamp),

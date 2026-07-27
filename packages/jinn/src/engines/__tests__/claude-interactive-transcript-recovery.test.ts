@@ -8,7 +8,11 @@ import path from "node:path";
 import { vi } from "vitest";
 vi.mock("node-pty", () => ({ spawn: vi.fn() }));
 
-import { findTranscriptForSession, lastAssistantTextFromTranscript } from "../claude-interactive.js";
+import {
+  assistantTextsFromTranscriptContent,
+  findTranscriptForSession,
+  lastAssistantTextFromTranscript,
+} from "../claude-interactive.js";
 
 /** Write a minimal Claude transcript (JSONL) with the given assistant texts in order. */
 function writeTranscript(dir: string, sessionId: string, assistantTexts: string[]): string {
@@ -129,5 +133,51 @@ describe("transcript recovery (lost Stop hook → backfill from disk)", () => {
     const projects = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-proj-"));
     expect(findTranscriptForSession("", "/Users/test/.jinn", projects)).toBeUndefined();
     expect(findTranscriptForSession("never-existed", "/Users/test/.jinn", projects)).toBeUndefined();
+  });
+});
+
+/**
+ * The interim-row comparator needs EVERY assistant message of the turn, not just
+ * the last. Narration written before a tool call is its own message and will not
+ * prefix the final reply, so matching a narration row against the last message
+ * alone would find nothing and leave the row unrepaired.
+ */
+describe("turn assistant texts (provenance for interim-row repair)", () => {
+  const line = (text: string, timestamp?: string) => JSON.stringify({
+    type: "assistant",
+    ...(timestamp ? { timestamp } : {}),
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+
+  it("returns every assistant message of the turn, in order", () => {
+    const raw = [
+      JSON.stringify({ type: "user", message: { role: "user", content: "go" } }),
+      line("narration before the first tool call"),
+      line("narration before the second tool call"),
+      line("the final reply"),
+    ].join("\n") + "\n";
+    expect(assistantTextsFromTranscriptContent(raw)).toEqual([
+      "narration before the first tool call",
+      "narration before the second tool call",
+      "the final reply",
+    ]);
+  });
+
+  it("scopes to the turn window and drops reasoning-only messages", () => {
+    const raw = [
+      line("a previous turn", "2026-06-16T10:00:00.000Z"),
+      line("<thinking>private</thinking>", "2026-06-16T10:00:10.000Z"),
+      line("this turn's narration", "2026-06-16T10:00:11.000Z"),
+      line("this turn's reply", "2026-06-16T10:00:12.000Z"),
+    ].join("\n") + "\n";
+    expect(assistantTextsFromTranscriptContent(raw, Date.parse("2026-06-16T10:00:05.000Z"))).toEqual([
+      "this turn's narration",
+      "this turn's reply",
+    ]);
+  });
+
+  it("returns an empty list rather than throwing on a transcript with no assistant text", () => {
+    expect(assistantTextsFromTranscriptContent("")).toEqual([]);
+    expect(assistantTextsFromTranscriptContent("not json\n{}\n")).toEqual([]);
   });
 });
