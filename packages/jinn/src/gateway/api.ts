@@ -7060,8 +7060,10 @@ async function runWebSession(
       error: result.error,
       streamedBlocks,
     });
-    // Observe-only: logs what it would strip, writes nothing. Positioned here
-    // because the eventual mutating deploy must precede settlePartialMessages.
+    // OBSERVE-ONLY: computes and logs what it would strip, and writes nothing.
+    // Enabling the mutation is a separate, separately-reviewed deploy — the
+    // computed repair content going unused is deliberate, not an oversight.
+    // Positioned here because that later deploy must precede settlePartialMessages.
     observePreservedInterimRows(currentSession.id, result, streamedBlocks, preservedMessageIds);
     // Durable structured blocks remain on their evidence row. Transient blocks
     // are deliberately not copied onto the final answer (live completion drops

@@ -302,9 +302,12 @@ function loggablePrefix(prefix: string): string {
  * deploy. `InterimRowRepair.content` is the text that deploy will write, which
  * is why it is computed and asserted now rather than left for later.
  *
- * When the write does return it must go BEFORE `settlePartialMessages`:
- * `updatePartialMessage` only touches rows that are still `partial = 1`, and a
- * settled row is no longer one. The call site is already positioned for that.
+ * When the write does return it must go BEFORE `settlePartialMessages`: the
+ * registry's partial-row update helper only touches rows that are still
+ * `partial = 1`, and a settled row is no longer one. The call site is already
+ * positioned for that. The helper is named in neither the code nor this comment
+ * on purpose — deploy verification greps this file for that identifier and
+ * expects zero hits, and a doc mention would trip a gate meant to catch a write.
  *
  * Never silent: proposed repairs AND every category of refusal are logged, so a
  * residual leak shows up in the log rather than being invisible. A turn from an
