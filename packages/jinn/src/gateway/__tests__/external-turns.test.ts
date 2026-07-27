@@ -115,46 +115,6 @@ describe("readTranscriptTail", () => {
   it("returns null (not []) when the file is unreadable", () => {
     expect(ext.readTranscriptTail(path.join(tmp, "nope.jsonl"), 0)).toBeNull();
   });
-
-  /**
-   * `<suggestion>` is a model-authored guess at the next USER turn. Persisted as
-   * assistant text it reads back as a genuine operator instruction, so it is
-   * excised here too — this reader also feeds the api.ts full-transcript backfill.
-   * Excision, not entry-drop: the suggestion often arrives fused to a real reply.
-   */
-  it("excises suggestion blocks from assistant entries and drops entries left with nothing", () => {
-    const file = writeTranscript([
-      { type: "user", text: "<suggestion>user text is left alone</suggestion>", ts: iso(12_000) },
-      { type: "assistant", text: "<suggestion>ask about the notifiers</suggestion>the real answer", ts: iso(10_000) },
-      { type: "assistant", text: "<suggestion>Ask Forge to re-arm the notifier.</suggestion>", ts: iso(5_000) },
-    ]);
-    const tail = ext.readTranscriptTail(file, Date.now() - 30_000);
-    expect(tail!.map((e) => [e.role, e.content])).toEqual([
-      ["user", "<suggestion>user text is left alone</suggestion>"],
-      ["assistant", "the real answer"],
-    ]);
-  });
-
-  /** The text blocks join with NO separator, so a block can straddle two of them
-   *  — matchable only after the join. This is jinn's own reconstruction, which
-   *  keeps markup verbatim, so the wrapper is genuinely present here. */
-  it("strips a suggestion straddling two text blocks of one assistant entry", () => {
-    const file = path.join(tmp, `straddle-${++seq}.jsonl`);
-    fs.writeFileSync(file, JSON.stringify({
-      type: "assistant",
-      timestamp: iso(5_000),
-      isSidechain: false,
-      message: {
-        role: "assistant",
-        content: [
-          { type: "text", text: "<suggestion>keep the rest" },
-          { type: "text", text: " silent</suggestion>the real answer" },
-        ],
-      },
-    }) + "\n");
-    const tail = ext.readTranscriptTail(file, Date.now() - 30_000);
-    expect(tail!.map((e) => [e.role, e.content])).toEqual([["assistant", "the real answer"]]);
-  });
 });
 
 describe("syncExternalTurn", () => {
@@ -338,25 +298,6 @@ describe("syncExternalTurn", () => {
     // Redelivered Stop with the same text → deduped against the newest message.
     expect(ext.syncExternalTurn(id, emit, payload)).toBe(0);
     expect(reg.getMessages(id)).toHaveLength(1);
-  });
-
-  it("sanitizes the hook-payload fallback text and persists nothing when only a suggestion remains", () => {
-    const id = makeSession({ engineSessionId: "no-such-claude-session" });
-    const missing = path.join(tmp, "missing.jsonl");
-    expect(ext.syncExternalTurn(id, emit, {
-      hook_event_name: "Stop",
-      transcript_path: missing,
-      last_assistant_message: "<suggestion>ask about the notifiers</suggestion>answer from hook",
-    })).toBe(1);
-    expect(reg.getMessages(id).map((m) => [m.role, m.content])).toEqual([["assistant", "answer from hook"]]);
-
-    const bare = makeSession({ engineSessionId: "no-such-claude-session" });
-    expect(ext.syncExternalTurn(bare, emit, {
-      hook_event_name: "Stop",
-      transcript_path: missing,
-      last_assistant_message: "<suggestion>Ask Forge to re-arm the notifier.</suggestion>",
-    })).toBe(0);
-    expect(reg.getMessages(bare)).toHaveLength(0);
   });
 
   it("reconciles an already-persisted turn in place — newer continuation entries upgrade a truncated assistant row instead of duplicating (cutoff + dup fix)", () => {

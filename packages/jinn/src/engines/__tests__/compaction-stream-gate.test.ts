@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  CompactionStreamGate,
-  sanitizeAssistantText,
-  sseEventToDeltas,
-  stripSuggestionBlocks,
-} from "../claude-interactive.js";
+import { CompactionStreamGate, sseEventToDeltas } from "../claude-interactive.js";
 import type { StreamDelta } from "../../shared/types.js";
 
 const text = (content: string): StreamDelta[] => [{ type: "text", content }];
@@ -172,56 +167,5 @@ describe("CompactionStreamGate", () => {
     gate.reset();
     const out = [...gate.accept(text("Real reply.")), ...gate.end()];
     expect(joined(out)).toBe("Real reply.");
-  });
-});
-
-describe("stripSuggestionBlocks", () => {
-  it("removes a balanced block", () => {
-    expect(stripSuggestionBlocks("<suggestion>ask about X</suggestion>")).toBe("");
-  });
-
-  it("keeps a concatenated real reply byte-identical apart from the removed block", () => {
-    const reply = "CTO's message crossed with mine — here is the diff.";
-    expect(stripSuggestionBlocks(`<suggestion>keep the rest silent</suggestion>${reply}`)).toBe(reply);
-  });
-
-  it("tolerates attributes, inner whitespace, and casing", () => {
-    expect(stripSuggestionBlocks('before< Suggestion  id="1" >x</ SUGGESTION >after')).toBe("beforeafter");
-  });
-
-  it("removes every block, not just the first", () => {
-    expect(stripSuggestionBlocks("a<suggestion>1</suggestion>b<suggestion>2</suggestion>c")).toBe("abc");
-  });
-
-  it("fails closed on an unterminated block — strips to end of string", () => {
-    expect(stripSuggestionBlocks("Real answer.<suggestion>ask me about X")).toBe("Real answer.");
-  });
-
-  it("leaves ordinary text and lookalike tags untouched", () => {
-    expect(stripSuggestionBlocks("Two <suggestions> follow: a < b.")).toBe("Two <suggestions> follow: a < b.");
-  });
-});
-
-describe("sanitizeAssistantText", () => {
-  it("strips reasoning and suggestion blocks in one pass, keeping the real reply", () => {
-    const raw = "<thinking>private</thinking><suggestion>ask about X</suggestion>Visible answer.";
-    expect(sanitizeAssistantText(raw)).toBe("Visible answer.");
-  });
-
-  it("returns empty for a message that is nothing but a suggestion", () => {
-    expect(sanitizeAssistantText("<suggestion>Ask Forge to re-arm the notifier.</suggestion>")).toBe("");
-  });
-
-  /**
-   * KNOWN LIMITATION, asserted rather than hidden. This filter is tag-based. The
-   * Stop hook's `last_assistant_message` is an opaque string precomputed by the
-   * CLI, and the evidence says a suggestion can arrive there with its wrapper
-   * ALREADY removed — bare prose. That shape is byte-for-byte indistinguishable
-   * from a genuine assistant reply, so it passes through untouched. This test
-   * pins that reality; do not read it as protection.
-   */
-  it("cannot detect a pre-stripped suggestion — bare prose passes through unchanged", () => {
-    const preStripped = "Ask Forge to re-arm the notifier.";
-    expect(sanitizeAssistantText(preStripped)).toBe(preStripped);
   });
 });

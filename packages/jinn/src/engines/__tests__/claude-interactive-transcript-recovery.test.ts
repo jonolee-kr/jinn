@@ -71,12 +71,12 @@ describe("transcript recovery (lost Stop hook → backfill from disk)", () => {
 
   /**
    * This reader reconstructs assistant text itself, joining a message's text
-   * blocks with NO separator — so a `<suggestion>` block can straddle two blocks
-   * and is only detectable after the join. Sanitizing here (not per-block, and
-   * before the emptiness check) covers both callers: the mid-turn lost-Stop
-   * recovery and the post-settle backfill.
+   * blocks with NO separator — so a reasoning block can straddle two blocks and
+   * is only detectable after the join. Stripping here rather than at each caller
+   * covers both of them: the mid-turn lost-Stop watchdog and the post-settle
+   * backfill.
    */
-  it("strips a suggestion block that straddles two text blocks of one message", () => {
+  it("strips a thinking block that straddles two text blocks of one message", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-tr-"));
     const file = path.join(tmp, "straddle.jsonl");
     fs.writeFileSync(file, JSON.stringify({
@@ -84,19 +84,25 @@ describe("transcript recovery (lost Stop hook → backfill from disk)", () => {
       message: {
         role: "assistant",
         content: [
-          { type: "text", text: "<suggestion>keep the rest" },
-          { type: "text", text: " silent</suggestion>The real answer." },
+          { type: "text", text: "<thinking>private" },
+          { type: "text", text: " reasoning</thinking>The real answer." },
         ],
       },
     }) + "\n");
     expect(lastAssistantTextFromTranscript(file)).toBe("The real answer.");
   });
 
-  it("skips a suggestion-only message and recovers the last one with real content", () => {
+  /**
+   * Regression guard for a latent bug: stripping happens BEFORE the emptiness
+   * check, so a message that was entirely reasoning is skipped rather than
+   * returned. Both callers gate on this result, and the lost-Stop watchdog used
+   * to pass its gate on unstripped text and then settle the turn with no text.
+   */
+  it("skips a reasoning-only message and recovers the last one with real content", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jinn-tr-"));
-    const file = writeTranscript(tmp, "sess-sug", [
+    const file = writeTranscript(tmp, "sess-thinking", [
       "the real answer",
-      "<suggestion>Ask Forge to re-arm the notifier.</suggestion>",
+      "<thinking>only private reasoning here</thinking>",
     ]);
     expect(lastAssistantTextFromTranscript(file)).toBe("the real answer");
   });

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StreamDelta } from "../../shared/types.js";
 import { foldPartialText, formatEngineErrorAssistantMessage, normalizeBlockDeltaForTurn, shouldPersistFinalAssistantMessage } from "../api.js";
-import { sanitizeAssistantText } from "../../engines/claude-interactive.js";
 
 describe("foldPartialText (mid-turn partial accumulation)", () => {
   const text = (content: string): StreamDelta => ({ type: "text", content });
@@ -41,24 +40,6 @@ describe("block finalization", () => {
       resultText: "",
       quietPreempted: false,
     })).toBe(false);
-  });
-
-  /**
-   * End of the final-message path: a turn whose only assistant text was a
-   * `<suggestion>` block sanitizes to nothing, so no row is written at all —
-   * the leak leaves no bubble behind. A suggestion fused to a real reply still
-   * persists, carrying only the reply.
-   */
-  it("writes no final row for a turn that was nothing but a suggestion", () => {
-    const resultText = sanitizeAssistantText("<suggestion>Ask Forge to re-arm the notifier.</suggestion>");
-    expect(resultText).toBe("");
-    expect(shouldPersistFinalAssistantMessage({ resultText, quietPreempted: false })).toBe(false);
-  });
-
-  it("still writes the final row when a suggestion was fused to a real reply", () => {
-    const resultText = sanitizeAssistantText("<suggestion>keep the rest silent</suggestion>CTO's message crossed with mine.");
-    expect(resultText).toBe("CTO's message crossed with mine.");
-    expect(shouldPersistFinalAssistantMessage({ resultText, quietPreempted: false })).toBe(true);
   });
 
   it("does not persist preempted turns", () => {

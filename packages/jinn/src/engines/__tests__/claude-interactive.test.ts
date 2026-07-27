@@ -101,33 +101,6 @@ describe("TurnResolver", () => {
     expect(v.sessionId).toBe("warm-sid");
   });
 
-  /**
-   * The Stop hook's last_assistant_message is what actually becomes the stored
-   * assistant row, so a `<suggestion>` block reaching here is read back by other
-   * agents as a genuine operator instruction. Both observed shapes are covered:
-   * fused to the front of a real reply, and standalone.
-   */
-  it("strips a suggestion block fused to the front of Stop hook assistant text", async () => {
-    const r = new TurnResolver({ fallbackSessionId: "warm-sid", assumeStarted: true });
-    r.onHook({
-      hook_event_name: "Stop",
-      last_assistant_message: "<suggestion>keep the rest silent</suggestion>CTO's message crossed with mine.",
-    });
-    const v = await r.promise;
-    expect(v.result).toBe("CTO's message crossed with mine.");
-    expect(v.result).not.toContain("keep the rest silent");
-  });
-
-  it("settles with no text when the Stop hook message is nothing but a suggestion", async () => {
-    const r = new TurnResolver({ fallbackSessionId: "warm-sid", assumeStarted: true });
-    r.onHook({
-      hook_event_name: "Stop",
-      last_assistant_message: "<suggestion>Ask Forge to re-arm the notifier.</suggestion>",
-    });
-    const v = await r.promise;
-    expect(v.result).toBe("");
-  });
-
   it("settles immediately on StopFailure (does not wait for SessionStart) and exposes it", async () => {
     const r = new TurnResolver({ fallbackSessionId: "old" });
     r.onHook({ hook_event_name: "StopFailure", error: "rate_limit", error_details: "resets 3pm" });
@@ -154,15 +127,6 @@ describe("TurnResolver", () => {
     const v = await r.promise;
     expect(v.result).toBe("Visible transcript answer.");
     expect(v.result).not.toContain("private transcript reasoning");
-  });
-
-  it("strips leaked suggestion blocks from recovered transcript text", async () => {
-    const r = new TurnResolver({ fallbackSessionId: "old" });
-    r.onHook({ hook_event_name: "SessionStart", session_id: "c1" });
-    r.completeRecovered("<suggestion>ask about the notifiers</suggestion>Visible transcript answer.", "c1");
-    const v = await r.promise;
-    expect(v.result).toBe("Visible transcript answer.");
-    expect(v.result).not.toContain("ask about the notifiers");
   });
 });
 

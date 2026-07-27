@@ -162,12 +162,14 @@ export function lastAssistantTextFromTranscript(transcriptPath: string, afterMs?
     }
     const content = msg?.message?.content;
     if (!Array.isArray(content)) continue;
-    // Sanitize AFTER the join, never per-block: this reconstruction concatenates
-    // the text blocks with no separator, so a `<suggestion>` block can straddle
-    // two of them and is only matchable once they are one string. Doing it before
-    // the emptiness check also means a suggestion-only message is skipped, and
-    // recovery falls back to the last message that carried real content.
-    const text = sanitizeAssistantText(content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join(""));
+    // Strip AFTER the join, never per-block: this reconstruction concatenates the
+    // text blocks with no separator, so a reasoning block can straddle two of them
+    // and is only matchable once they are one string. Stripping before the
+    // emptiness check also means a message that was ENTIRELY reasoning is skipped
+    // rather than returned — both callers gate on this result, and the lost-Stop
+    // watchdog below would otherwise pass its gate on unstripped text and settle
+    // the turn empty. Recovery falls back to the last message with real content.
+    const text = stripReasoningBlocks(content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join(""));
     if (text) last = text;
   }
   return last;
@@ -178,43 +180,6 @@ export function stripReasoningBlocks(text: string): string {
     .replace(/<\s*(thinking|reasoning|thought)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
     .replace(/```(?:thinking|reasoning|thought)\b[\s\S]*?```/gi, "")
     .trim();
-}
-
-/** A complete `<suggestion …>` opener, and its closer. */
-const SUGGESTION_OPEN_RE = /<\s*suggestion\b[^>]*>/i;
-const SUGGESTION_CLOSE_RE = /<\s*\/\s*suggestion\s*>/i;
-
-/**
- * `<suggestion>…</suggestion>` is engine meta-output: the model's guess at the
- * NEXT USER TURN. Nothing in Jinn produces or consumes it, so it flows into the
- * stored transcript as ordinary `role: "assistant"` text — where the next agent
- * to read the session acts on it as a genuine operator instruction. Excise the
- * span rather than dropping the message: the block commonly arrives fused, with
- * no separator, to the front of a real reply, and dropping that loses real work.
- *
- * An UNTERMINATED block fails CLOSED — an opener with no closer strips to end of
- * string. Losing a trailing fragment beats leaking a fabricated instruction.
- */
-export function stripSuggestionBlocks(text: string): string {
-  return text
-    .replace(new RegExp(`${SUGGESTION_OPEN_RE.source}[\\s\\S]*?${SUGGESTION_CLOSE_RE.source}`, "gi"), "")
-    .replace(new RegExp(`${SUGGESTION_OPEN_RE.source}[\\s\\S]*$`, "i"), "")
-    .trim();
-}
-
-/**
- * Every assistant text Jinn persists goes through here — the one implementation,
- * imported by the gateway's transcript sync rather than copied.
- *
- * LIMITATION: this is tag-based, and that is not a complete defence. Text that
- * jinn reconstructs itself from raw JSONL keeps its markup, so a block is
- * matchable there. But the Stop hook's `last_assistant_message` is an opaque
- * string precomputed by the CLI, and a suggestion can reach it with the wrapper
- * ALREADY removed — bare prose, indistinguishable from a genuine reply. Nothing
- * here can catch that shape; see the test that pins the behaviour.
- */
-export function sanitizeAssistantText(text: string): string {
-  return stripSuggestionBlocks(stripReasoningBlocks(text));
 }
 
 /** Cost for ONE turn. `afterMs` (the turn's start) scopes the cumulative
@@ -339,6 +304,20 @@ export function sseEventToDeltas(e: SseDataEvent): StreamDelta[] {
  *  and drop the whole message when it matches. */
 const COMPACTION_OPENER = "<analysis>";
 
+/**
+ * `<suggestion>…</suggestion>` is engine meta-output: the model's guess at the
+ * NEXT USER TURN. Nothing in Jinn produces or consumes it, and the CLI does not
+ * write it to its own transcript — it exists only in the live stream, from which
+ * it reached stored sessions as ordinary `role: "assistant"` text that the next
+ * agent to read the session acted on as a genuine operator instruction.
+ *
+ * Used only by the stream filter here. The final-message paths need no
+ * equivalent: their sources are the CLI's transcript and its precomputed
+ * `last_assistant_message`, both of which are provably clean.
+ */
+const SUGGESTION_OPEN_RE = /<\s*suggestion\b[^>]*>/i;
+const SUGGESTION_CLOSE_RE = /<\s*\/\s*suggestion\s*>/i;
+
 /** True while `s` (a run starting at a `<`) could still grow into a suggestion
  *  opener: still spelling the tag name, or spelled it with attributes pending. */
 function couldOpenSuggestion(s: string): boolean {
@@ -347,9 +326,11 @@ function couldOpenSuggestion(s: string): boolean {
   return "suggestion".startsWith(rest) || (rest.startsWith("suggestion") && !s.includes(">"));
 }
 
-/** Streaming counterpart of stripSuggestionBlocks: excises `<suggestion>` spans
- *  from a live text stream. Text whose tail could still become an opener is held
- *  back, because the opener routinely arrives split across deltas. */
+/** Excises `<suggestion>` spans from a live text stream — the only place the tag
+ *  exists. Text whose tail could still become an opener is held back, because the
+ *  opener routinely arrives split across deltas. An UNTERMINATED block fails
+ *  CLOSED: better to lose a trailing fragment than to leak a fabricated
+ *  instruction. */
 class SuggestionStreamFilter {
   private carry = "";
   private inside = false;
@@ -407,7 +388,8 @@ class SuggestionStreamFilter {
   }
 
   /** Message finished. An open block failed to close — drop it (fail closed,
-   *  matching stripSuggestionBlocks); anything else still held was never a tag. */
+   *  better to lose a trailing fragment than to leak a fabricated instruction);
+   *  anything else still held was never a tag. */
   end(): string {
     const rest = this.inside ? "" : this.carry;
     this.reset();
@@ -586,7 +568,7 @@ export class TurnResolver {
     // Native local commands (/usage, /limits, …) produce no new assistant
     // message; the Stop hook's last_assistant_message is the prior turn's stale
     // text. Settling with it would persist a duplicate chat echo — settle empty.
-    const text = this.opts.native ? "" : sanitizeAssistantText(String(this.stopPayload.last_assistant_message ?? ""));
+    const text = this.opts.native ? "" : stripReasoningBlocks(String(this.stopPayload.last_assistant_message ?? ""));
     this.settle({ sessionId: sid, result: text, error: undefined, numTurns: 1 });
   }
 
@@ -608,7 +590,7 @@ export class TurnResolver {
 
   completeRecovered(text: string, sessionId?: string): void {
     if (sessionId && !this.claudeSessionId) this.claudeSessionId = sessionId;
-    this.settle({ sessionId: this.claudeSessionId ?? this.opts.fallbackSessionId ?? "", result: sanitizeAssistantText(text), numTurns: 1 });
+    this.settle({ sessionId: this.claudeSessionId ?? this.opts.fallbackSessionId ?? "", result: stripReasoningBlocks(text), numTurns: 1 });
   }
 
   /** Proof of life (SSE delta / tool hook) while a StopFailure is pending —
@@ -1111,8 +1093,8 @@ export class InteractiveClaudeEngine implements InterruptibleEngine, PtyViewEngi
       const sid = resolver.sessionId ?? opts.resumeSessionId ?? result.sessionId;
       const recoveryPath = sid ? findTranscriptForSession(sid) : undefined;
       const recovered = recoveryPath ? lastAssistantTextFromTranscript(recoveryPath, turnStartedAt) : undefined;
-      // Already sanitized and non-empty by lastAssistantTextFromTranscript — a
-      // turn whose only transcript text was a suggestion recovers nothing.
+      // Already stripped and non-empty by lastAssistantTextFromTranscript — a
+      // turn whose only transcript text was reasoning recovers nothing.
       if (recovered) {
         logger.info(`Recovered ${recovered.length} chars of lost turn text for session ${jinnSessionId} from transcript (Stop hook missing)`);
         result.result = recovered;
@@ -1465,7 +1447,7 @@ export class InteractiveClaudeEngine implements InterruptibleEngine, PtyViewEngi
       const text = String(h.last_assistant_message ?? "");
       const sid = typeof h.session_id === "string" ? h.session_id : "";
       this.cancelLateRecovery(jinnSessionId);
-      const safeText = sanitizeAssistantText(text);
+      const safeText = stripReasoningBlocks(text);
       if (safeText.trim()) {
         logger.info(`InteractiveClaudeEngine: late Stop superseded failed turn for ${jinnSessionId}`);
         opts.onLateRecovery?.({ result: safeText, sessionId: sid });
