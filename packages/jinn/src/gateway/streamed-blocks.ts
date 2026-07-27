@@ -36,11 +36,20 @@ export function completedStreamedBlockIds(args: {
     const durableBlock = message.blocks?.some((block) =>
       block.type === "delegation" || block.type === "dispatch",
     );
+    // A streamed prose row that DIFFERS from the final result is promoted to a
+    // durable message — which is how stream-only text (a `<suggestion>` the CLI
+    // never wrote to its own transcript) reached stored sessions ahead of the
+    // real reply. `endsWith`, not `!==`: a row ending with the final result is
+    // not interim narration, it is the final message plus stream-only leading
+    // junk — a superset duplicate, so drop it and let the real final row stand.
+    // Deliberately `endsWith` over `includes`: narration that merely CONTAINS a
+    // short result ("Done. Checking the tests…" against "Done.") is genuine and
+    // must survive. Judged on shape alone, so it holds for unmarked junk too.
     const plainInterimProse =
       (message.role === undefined || message.role === "assistant")
       && !message.blocks?.length
       && Boolean(message.content.trim())
-      && (!exactResult || message.content.trim() !== exactResult);
+      && (!exactResult || !message.content.trim().endsWith(exactResult));
     const preserve =
       message.role === "user"
       || message.role === "notification"

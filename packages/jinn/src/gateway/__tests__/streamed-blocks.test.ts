@@ -63,6 +63,61 @@ describe("streamed block persistence", () => {
     })]).toEqual(["distinct"]);
   });
 
+  /**
+   * A streamed prose row that DIFFERS from the final result is promoted to a
+   * durable message — that promotion is how stream-only text reached stored
+   * transcripts. A row ending with the final result is not narration: it is the
+   * final message plus stream-only leading junk, i.e. a superset duplicate. Drop
+   * it and let the real final row stand. Content-shape only — no tag knowledge,
+   * so it holds whether or not the junk carried markup.
+   */
+  it("drops a streamed row that is the final result plus leading junk (tagged)", () => {
+    expect([...completedStreamedBlockIds({
+      quietPreempted: false,
+      rateLimited: false,
+      result: "Reply",
+      error: null,
+      streamedBlocks: [{ id: "fused", content: "<suggestion>keep going</suggestion>Reply" }],
+    })]).toEqual([]);
+  });
+
+  it("drops the same superset row when the junk carries no markup at all", () => {
+    expect([...completedStreamedBlockIds({
+      quietPreempted: false,
+      rateLimited: false,
+      result: "Leg 1 returned clean.",
+      error: null,
+      streamedBlocks: [{ id: "fused", content: "keep goingLeg 1 returned clean." }],
+    })]).toEqual([]);
+  });
+
+  /**
+   * KNOWN RESIDUAL, asserted rather than hidden. A standalone bare suggestion —
+   * no markup, and not a superset of the final result — is indistinguishable
+   * from genuine interim narration by content alone, so it is still preserved.
+   * Nothing in this function can separate the two; do not read this as coverage.
+   */
+  it("still preserves a standalone bare row — indistinguishable from narration", () => {
+    expect([...completedStreamedBlockIds({
+      quietPreempted: false,
+      rateLimited: false,
+      result: "Reply",
+      error: null,
+      streamedBlocks: [{ id: "bare", content: "keep going" }],
+    })]).toEqual(["bare"]);
+  });
+
+  /** The guard that matters most: genuine interim narration must survive. */
+  it("preserves genuine interim narration that does not end with the final result", () => {
+    expect([...completedStreamedBlockIds({
+      quietPreempted: false,
+      rateLimited: false,
+      result: "Done.",
+      error: null,
+      streamedBlocks: [{ id: "narration", content: "Working on it…" }],
+    })]).toEqual(["narration"]);
+  });
+
   it("does not dedupe multiple fragments that merely concatenate to the final result", () => {
     expect([...completedStreamedBlockIds({
       quietPreempted: false,
