@@ -1,5 +1,12 @@
-import { describe, it, expect } from "vitest";
-import { clearDraft, draftKey, readDraft, writeDraft, type DraftStore } from "../composer-drafts";
+import { describe, it, expect, beforeEach } from "vitest";
+import {
+  cacheDraft,
+  clearDraft,
+  draftKey,
+  readDraft,
+  writeDraft,
+  type DraftStore,
+} from "../composer-drafts";
 
 /** In-memory `DraftStore` — the same surface `localStorage` exposes. */
 function memStore(seed: Record<string, string> = {}): DraftStore {
@@ -35,12 +42,55 @@ function hostileStore(): DraftStore {
   };
 }
 
+/**
+ * Run `body` with a global `localStorage` whose *getter* throws. Sandboxed
+ * iframes, blocked third-party storage and some privacy modes behave this way:
+ * merely touching the property raises, before any method is called.
+ */
+function withThrowingLocalStorage(body: () => void): void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw new Error("SecurityError: storage is disabled");
+    },
+  });
+  try {
+    body();
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete (globalThis as Record<string, unknown>).localStorage;
+  }
+}
+
 /** Fill `store` with `count` drafts whose `updatedAt` ascends from 1 (oldest first). */
 function seedDrafts(store: DraftStore, count: number): void {
   for (let i = 1; i <= count; i++) {
     store.setItem(draftKey(`s${i}`), JSON.stringify({ text: `draft ${i}`, updatedAt: i }));
   }
 }
+
+/**
+ * Read the way a fresh page load does: in-memory mirror cold, storage warm.
+ * Storage specs must go through this — otherwise the memory cache answers and a
+ * broken localStorage write would still look like it round-tripped.
+ */
+function readAfterReload(sessionKey: string, store: DraftStore): string {
+  clearDraft(sessionKey, null); // drops the cached entry only; `null` store is untouched
+  return readDraft(sessionKey, store);
+}
+
+/** Session keys these specs reuse; the memory cache is module-level. */
+const REUSED_KEYS = [
+  ...Array.from({ length: 51 }, (_, i) => `s${i}`),
+  "fresh",
+  "cached",
+  "getter",
+];
+
+beforeEach(() => {
+  for (const key of REUSED_KEYS) clearDraft(key, null);
+});
 
 describe("composer-drafts", () => {
   it("namespaces the key per session with an unambiguous colon prefix", () => {
@@ -54,12 +104,12 @@ describe("composer-drafts", () => {
     expect(readDraft("s1", memStore())).toBe("");
   });
 
-  it("round-trips a draft per session", () => {
+  it("round-trips a draft per session through storage", () => {
     const store = memStore();
     writeDraft("s1", "hello from A", store);
     writeDraft("s2", "hello from B", store);
-    expect(readDraft("s1", store)).toBe("hello from A");
-    expect(readDraft("s2", store)).toBe("hello from B");
+    expect(readAfterReload("s1", store)).toBe("hello from A");
+    expect(readAfterReload("s2", store)).toBe("hello from B");
   });
 
   it("persists a draft as text plus updatedAt", () => {
@@ -91,7 +141,7 @@ describe("composer-drafts", () => {
     writeDraft("s2", "for B", store);
     clearDraft("s1", store);
     expect(store.getItem(draftKey("s1"))).toBe(null);
-    expect(readDraft("s2", store)).toBe("for B");
+    expect(readAfterReload("s2", store)).toBe("for B");
   });
 
   it("reads an empty string from malformed JSON", () => {
@@ -124,6 +174,16 @@ describe("composer-drafts", () => {
     expect(() => clearDraft("s1", null)).not.toThrow();
   });
 
+  it("survives a localStorage getter that throws on access", () => {
+    // `defaultStore()` is a default parameter, so it evaluates BEFORE the
+    // function body's try/catch. A throwing getter must still not escape.
+    withThrowingLocalStorage(() => {
+      expect(readDraft("getter")).toBe("");
+      expect(() => writeDraft("s41", "text", undefined)).not.toThrow();
+      expect(() => clearDraft("s42")).not.toThrow();
+    });
+  });
+
   it("caps the table at 50 drafts, evicting the oldest by updatedAt", () => {
     const store = memStore();
     seedDrafts(store, 50);
@@ -131,10 +191,10 @@ describe("composer-drafts", () => {
     writeDraft("fresh", "brand new", store);
 
     expect(store.length).toBe(50);
-    expect(readDraft("s1", store)).toBe(""); // oldest evicted
-    expect(readDraft("s2", store)).toBe("draft 2"); // next-oldest kept
-    expect(readDraft("s50", store)).toBe("draft 50");
-    expect(readDraft("fresh", store)).toBe("brand new");
+    expect(readAfterReload("s1", store)).toBe(""); // oldest evicted
+    expect(readAfterReload("s2", store)).toBe("draft 2"); // next-oldest kept
+    expect(readAfterReload("s50", store)).toBe("draft 50");
+    expect(readAfterReload("fresh", store)).toBe("brand new");
   });
 
   it("evicts nothing when updating a draft that already exists at cap", () => {
@@ -144,8 +204,8 @@ describe("composer-drafts", () => {
     writeDraft("s1", "edited in place", store);
 
     expect(store.length).toBe(50);
-    expect(readDraft("s1", store)).toBe("edited in place");
-    expect(readDraft("s2", store)).toBe("draft 2");
+    expect(readAfterReload("s1", store)).toBe("edited in place");
+    expect(readAfterReload("s2", store)).toBe("draft 2");
   });
 
   it("never evicts keys outside the draft namespace", () => {
@@ -155,7 +215,7 @@ describe("composer-drafts", () => {
     writeDraft("fresh", "brand new", store);
 
     expect(store.getItem("jinn-view-mode-s1")).toBe("cli");
-    expect(readDraft("fresh", store)).toBe("brand new");
+    expect(readAfterReload("fresh", store)).toBe("brand new");
   });
 
   it("retries a quota-failed write once after evicting the oldest draft", () => {
@@ -180,8 +240,65 @@ describe("composer-drafts", () => {
 
     writeDraft("s4", "must survive", store);
 
-    expect(readDraft("s4", store)).toBe("must survive");
-    expect(readDraft("s1", store)).toBe(""); // oldest dropped to make room
-    expect(readDraft("s2", store)).toBe("draft 2");
+    expect(readAfterReload("s4", store)).toBe("must survive");
+    expect(readAfterReload("s1", store)).toBe(""); // oldest dropped to make room
+    expect(readAfterReload("s2", store)).toBe("draft 2");
+  });
+});
+
+describe("composer-drafts memory mirror", () => {
+  it("reads back a cached draft with no storage at all", () => {
+    cacheDraft("cached", "memory only");
+    expect(readDraft("cached", null)).toBe("memory only");
+  });
+
+  it("prefers the cached draft over a stale stored one", () => {
+    const store = memStore({
+      [draftKey("cached")]: JSON.stringify({ text: "stale on disk", updatedAt: 1 }),
+    });
+    cacheDraft("cached", "just typed");
+    expect(readDraft("cached", store)).toBe("just typed");
+  });
+
+  it("lets an empty cached draft shadow storage that has not caught up", () => {
+    // The window right after a send: the composer is already empty but the
+    // debounced removal hasn't run, so storage still holds the sent text.
+    const store = memStore({
+      [draftKey("cached")]: JSON.stringify({ text: "already sent", updatedAt: 1 }),
+    });
+    cacheDraft("cached", "");
+    expect(readDraft("cached", store)).toBe("");
+  });
+
+  it("writeDraft populates the cache as well as storage", () => {
+    const store = memStore();
+    writeDraft("cached", "both layers", store);
+    expect(readDraft("cached", null)).toBe("both layers");
+  });
+
+  it("clearDraft drops the cached draft too", () => {
+    const store = memStore();
+    writeDraft("cached", "to be cleared", store);
+    clearDraft("cached", store);
+    expect(readDraft("cached", null)).toBe("");
+    expect(readDraft("cached", store)).toBe("");
+  });
+
+  it("caps the cache at 50 entries, dropping the least recently cached", () => {
+    for (let i = 1; i <= 50; i++) cacheDraft(`s${i}`, `cached ${i}`);
+    cacheDraft("fresh", "one too many");
+
+    expect(readDraft("s1", null)).toBe(""); // least recently cached dropped
+    expect(readDraft("s2", null)).toBe("cached 2");
+    expect(readDraft("fresh", null)).toBe("one too many");
+  });
+
+  it("re-caching a draft keeps it from being the next eviction", () => {
+    for (let i = 1; i <= 50; i++) cacheDraft(`s${i}`, `cached ${i}`);
+    cacheDraft("s1", "touched again"); // moves s1 to the newest slot
+    cacheDraft("fresh", "one too many");
+
+    expect(readDraft("s1", null)).toBe("touched again");
+    expect(readDraft("s2", null)).toBe(""); // s2 is now the oldest
   });
 });
