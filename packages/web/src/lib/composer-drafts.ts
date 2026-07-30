@@ -42,8 +42,39 @@ export function draftKey(sessionKey: string): string {
   return `${DRAFT_PREFIX}${sessionKey}`;
 }
 
+/**
+ * Reaching for `localStorage` can itself throw — a sandboxed iframe or blocked
+ * third-party storage raises on the property access, not on the method call.
+ * This runs as a default parameter, i.e. before the callers' try blocks, so it
+ * has to swallow that itself or it escapes into React render.
+ */
 function defaultStore(): DraftStore | null {
-  return typeof localStorage !== "undefined" ? localStorage : null;
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Synchronous mirror of every draft this page has touched, so a draft survives a
+ * remount that storage hasn't caught up with — and survives with no storage at
+ * all. Needed because React runs the incoming instance's render (which reads)
+ * before the outgoing instance's cleanup (which writes), so no effect-timing
+ * change can make the debounced storage write win that race.
+ *
+ * Insertion-ordered, so the first key is the least recently cached.
+ */
+const draftCache = new Map<string, string>();
+
+/** Mirror a draft in memory only — no storage I/O, safe to call every render. */
+export function cacheDraft(sessionKey: string, text: string): void {
+  draftCache.delete(sessionKey); // re-insert so recency drives eviction
+  draftCache.set(sessionKey, text);
+  for (const oldest of draftCache.keys()) {
+    if (draftCache.size <= MAX_DRAFTS) break;
+    draftCache.delete(oldest);
+  }
 }
 
 /** Parse a stored draft, treating anything unexpected as absent. */
@@ -81,8 +112,10 @@ function makeRoom(incomingKey: string, store: DraftStore): void {
   }
 }
 
-/** The stored draft for a session, or '' when there is none we can trust. */
+/** A session's draft — memory mirror first, then storage, '' when neither has one. */
 export function readDraft(sessionKey: string, store: DraftStore | null = defaultStore()): string {
+  const cached = draftCache.get(sessionKey);
+  if (cached !== undefined) return cached;
   try {
     return parseDraft(store?.getItem(draftKey(sessionKey)) ?? null)?.text ?? "";
   } catch {
@@ -91,6 +124,7 @@ export function readDraft(sessionKey: string, store: DraftStore | null = default
 }
 
 export function clearDraft(sessionKey: string, store: DraftStore | null = defaultStore()): void {
+  draftCache.delete(sessionKey);
   try {
     store?.removeItem(draftKey(sessionKey));
   } catch {
@@ -114,6 +148,7 @@ export function writeDraft(
     clearDraft(sessionKey, store);
     return;
   }
+  cacheDraft(sessionKey, text);
   if (!store) return;
 
   const key = draftKey(sessionKey);

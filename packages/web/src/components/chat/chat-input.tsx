@@ -7,7 +7,7 @@ import { useSkills } from '@/hooks/use-skills'
 import { WhisperDownloadModal } from '@/components/stt/whisper-download-modal'
 import { MicWaveform } from './mic-waveform'
 import { EmployeeAvatar } from '@/components/ui/employee-avatar'
-import { NEW_SESSION_DRAFT_KEY, readDraft, writeDraft } from '@/lib/composer-drafts'
+import { NEW_SESSION_DRAFT_KEY, cacheDraft, readDraft, writeDraft } from '@/lib/composer-drafts'
 
 /** Hold threshold (ms) that separates a quick tap from a tap-and-hold. */
 export const MIC_HOLD_THRESHOLD_MS = 250
@@ -297,15 +297,10 @@ export function ChatInput({
    * of the same path, since sendText resets `value` and an empty draft is
    * removed rather than stored. Text only — staged File attachments aren't
    * serializable, so those still don't survive a switch. */
-  // The key the current `value` belongs to. Restoring during render rather than
-  // in an effect means no commit ever pairs the outgoing session's text with the
-  // incoming session's key.
-  const loadedDraftForRef = useRef(draftSessionKey)
+  // `draftSessionKey` is fixed for the life of a mount: ChatPane keys this
+  // component by the same session id it passes as `sessionId`, so a switch
+  // remounts rather than re-keying in place.
   const pendingDraftRef = useRef<{ key: string; text: string } | null>(null)
-  if (loadedDraftForRef.current !== draftSessionKey) {
-    loadedDraftForRef.current = draftSessionKey
-    setValue(readDraft(draftSessionKey))
-  }
 
   // Commit an in-flight draft under the key it was typed in — never under a key
   // that has since become active.
@@ -317,17 +312,17 @@ export function ChatInput({
   }, [])
 
   useEffect(() => {
-    // Counterpart to mutating a ref during render: if React ever discards that
-    // render, the ref can outrun the props it was set from. Writing then would
-    // file the outgoing text under the wrong session, so skip instead.
-    if (loadedDraftForRef.current !== draftSessionKey) return
+    // Mirror to memory synchronously, storage on a debounce. The memory write
+    // has to be un-debounced: a remount that keeps the same draft key (picking
+    // an employee for a not-yet-created chat) reads during render, which happens
+    // before this instance's cleanup can flush, so storage is always too late.
+    cacheDraft(draftSessionKey, value)
     pendingDraftRef.current = { key: draftSessionKey, text: value }
     const timer = setTimeout(flushDraft, DRAFT_DEBOUNCE_MS)
     return () => clearTimeout(timer)
   }, [draftSessionKey, value, flushDraft])
 
-  // Flush on session change and on unmount, so the keystrokes right before a
-  // switch survive (ChatPane remounts the composer per session).
+  // Flush on unmount so the keystrokes right before a switch reach storage.
   useEffect(() => flushDraft, [draftSessionKey, flushDraft])
 
   const resize = useCallback((el: HTMLTextAreaElement) => {
