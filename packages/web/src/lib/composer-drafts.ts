@@ -145,7 +145,15 @@ export function writeDraft(
   store: DraftStore | null = defaultStore(),
 ): void {
   if (!text.trim()) {
-    clearDraft(sessionKey, store);
+    // Keep an empty tombstone in memory even if removal fails: a stale stored
+    // payload stays readable, and without the tombstone readDraft would fall
+    // through and resurrect an already-sent message.
+    cacheDraft(sessionKey, "");
+    try {
+      store?.removeItem(draftKey(sessionKey));
+    } catch {
+      /* tombstone keeps the stale payload unreachable this page load */
+    }
     return;
   }
   cacheDraft(sessionKey, text);
