@@ -86,6 +86,7 @@ const REUSED_KEYS = [
   "fresh",
   "cached",
   "getter",
+  "tombstone",
 ];
 
 beforeEach(() => {
@@ -268,6 +269,32 @@ describe("composer-drafts memory mirror", () => {
     });
     cacheDraft("cached", "");
     expect(readDraft("cached", store)).toBe("");
+  });
+
+  it("keeps a sent draft unreachable when removal fails but reads still work", () => {
+    // A transient removeItem failure leaves the stored payload in place. Without
+    // an empty tombstone, readDraft falls through to storage and hands back the
+    // message that was already sent.
+    const inner = memStore();
+    const store: DraftStore = {
+      get length() {
+        return inner.length;
+      },
+      getItem: (k) => inner.getItem(k),
+      key: (i) => inner.key(i),
+      setItem: (k, v) => inner.setItem(k, v),
+      removeItem: () => {
+        throw new Error("transient removal failure");
+      },
+    };
+
+    writeDraft("tombstone", "already sent", store);
+    writeDraft("tombstone", "", store); // the send empties the composer
+
+    expect(readDraft("tombstone", store)).toBe("");
+    // The stale payload really is still on disk — the tombstone is what hides it.
+    const stored = JSON.parse(inner.getItem(draftKey("tombstone")) as string) as { text: string };
+    expect(stored.text).toBe("already sent");
   });
 
   it("writeDraft populates the cache as well as storage", () => {
