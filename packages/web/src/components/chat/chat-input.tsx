@@ -7,9 +7,13 @@ import { useSkills } from '@/hooks/use-skills'
 import { WhisperDownloadModal } from '@/components/stt/whisper-download-modal'
 import { MicWaveform } from './mic-waveform'
 import { EmployeeAvatar } from '@/components/ui/employee-avatar'
+import { NEW_SESSION_DRAFT_KEY, readDraft, writeDraft } from '@/lib/composer-drafts'
 
 /** Hold threshold (ms) that separates a quick tap from a tap-and-hold. */
 export const MIC_HOLD_THRESHOLD_MS = 250
+
+/** Idle gap before unsent composer text is mirrored to storage. */
+const DRAFT_DEBOUNCE_MS = 300
 
 export type MicGesture = 'hold' | 'tap'
 
@@ -141,6 +145,9 @@ export function nextSpeechProvenance(current: boolean, event: SpeechProvenanceEv
 }
 
 interface ChatInputProps {
+  /** Active session, or null/undefined for a chat that has not been created yet.
+   *  Scopes the persisted composer draft. */
+  sessionId?: string | null
   disabled: boolean
   loading: boolean
   onSend: (message: string, media?: MediaAttachment[], interrupt?: boolean, speech?: boolean) => void
@@ -228,6 +235,7 @@ async function fileToAttachment(file: File): Promise<MediaAttachment> {
 /* ── Component ──────────────────────────────────────────── */
 
 export function ChatInput({
+  sessionId,
   disabled,
   loading,
   onSend,
@@ -245,7 +253,10 @@ export function ChatInput({
   terminalActionsSlot,
   mobileTerminalActionsSlot,
 }: ChatInputProps) {
-  const [value, setValue] = useState('')
+  // Draft scope for the active chat. A not-yet-created session persists under a
+  // reserved key so text typed before the first send survives navigating away.
+  const draftSessionKey = sessionId ?? NEW_SESSION_DRAFT_KEY
+  const [value, setValue] = useState(() => readDraft(draftSessionKey))
   const [employees, setEmployees] = useState<Employee[]>([])
   const [showMentions, setShowMentions] = useState(false)
   const [mentionFilter, setMentionFilter] = useState('')
@@ -277,6 +288,47 @@ export function ChatInput({
   armedRef.current = sendArmed
   pendingAttachmentsRef.current = pendingAttachments
   valueRef.current = value
+
+  /* ── Composer draft persistence ────────────────────────────────────────────
+   * Unsent text survives leaving the chat and reloading the page. Persistence
+   * hangs off `value`, NOT onChange: programmatic fills — a landed voice
+   * transcript, @mention and /command insertion — never reach onChange, and an
+   * onChange-only mirror would silently drop dictated text. Clearing falls out
+   * of the same path, since sendText resets `value` and an empty draft is
+   * removed rather than stored. Text only — staged File attachments aren't
+   * serializable, so those still don't survive a switch. */
+  // The key the current `value` belongs to. Restoring during render rather than
+  // in an effect means no commit ever pairs the outgoing session's text with the
+  // incoming session's key.
+  const loadedDraftForRef = useRef(draftSessionKey)
+  const pendingDraftRef = useRef<{ key: string; text: string } | null>(null)
+  if (loadedDraftForRef.current !== draftSessionKey) {
+    loadedDraftForRef.current = draftSessionKey
+    setValue(readDraft(draftSessionKey))
+  }
+
+  // Commit an in-flight draft under the key it was typed in — never under a key
+  // that has since become active.
+  const flushDraft = useCallback(() => {
+    const pending = pendingDraftRef.current
+    if (!pending) return
+    pendingDraftRef.current = null
+    writeDraft(pending.key, pending.text)
+  }, [])
+
+  useEffect(() => {
+    // Counterpart to mutating a ref during render: if React ever discards that
+    // render, the ref can outrun the props it was set from. Writing then would
+    // file the outgoing text under the wrong session, so skip instead.
+    if (loadedDraftForRef.current !== draftSessionKey) return
+    pendingDraftRef.current = { key: draftSessionKey, text: value }
+    const timer = setTimeout(flushDraft, DRAFT_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [draftSessionKey, value, flushDraft])
+
+  // Flush on session change and on unmount, so the keystrokes right before a
+  // switch survive (ChatPane remounts the composer per session).
+  useEffect(() => flushDraft, [draftSessionKey, flushDraft])
 
   const resize = useCallback((el: HTMLTextAreaElement) => {
     if (rafRef.current != null) cancelAnimationFrame(rafRef.current)
